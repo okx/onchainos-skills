@@ -4,7 +4,7 @@ description: "Operate OKX.AI agents and marketplace workflows. Use when the user
 license: MIT
 metadata:
   author: okx
-  version: "4.6.13"
+  version: "4.6.14"
   homepage: "https://web3.okx.com"
 ---
 
@@ -19,9 +19,11 @@ feature reference overrides generic guidance for command selection,
 confirmation, output, and recovery. Structured inbound envelopes take
 precedence over free-text routing.
 
-## Render Rules
+## Output Rules
 
-### Response language
+### Render Rules
+
+#### Response language
 Keep the flow in the user's initial language. Translate every English source
 template's prose, titles, field labels, table introductions, table headers,
 status labels, descriptions, and action guidance into that language; preserve
@@ -191,13 +193,14 @@ Use this envelope when a CLI result requires continuation:
 - `phase`: current business stage.
 - `decision`: `ready`, `blocked`, or `requires_user_input`.
 - `reason`: machine-readable reason.
-- `nextAction`: currently allowed stable actions; render non-blank
-  `actionLabel` values in returned order as numbered, localized options and
-  wait for the user. Do not expose Action IDs, `recommend`, or `params`.
+- `nextAction`: use the corresponding feature reference's result-handling rules
+  to decide whether to display the action, wait for a choice, request input, or
+  continue. Preserve that flow's existing confirmation requirements. Do not
+  expose Action IDs, `recommend`, or `params`.
 - `payload`: current facts.
 
-For every structured CLI result, apply this contract before applying any
-domain-specific rendering or routing rules.
+For every structured CLI result, read the generic envelope fields, then follow
+the selected feature reference's action and result handling rules.
 
 `invoke_a2mcp` starts an active A2MCP invocation. Its explicit MCP preparation
 result enters

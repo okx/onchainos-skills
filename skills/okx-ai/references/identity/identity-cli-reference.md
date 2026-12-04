@@ -46,7 +46,12 @@ onchainos agent create --role <role> --name <name> [--description <text>] [--pic
 
 ASP requires `description`, `picture`, and at least one service. User and
 Evaluator omit `--service`. Read `newAgentId` first, then `agent.agentId` as a
-fallback.
+fallback. A successful result may also contain `data.nextAction` when
+communication preparation should continue. The field is omitted when no action
+is required; when present, its value is exactly
+`[{"id":"prepare_communication"}]`. Follow the Action Routing entry even when
+`newAgentId` is null; do not wait for an ID or infer the action from role or
+service fields.
 
 ### `agent get-agents`
 

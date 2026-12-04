@@ -23,15 +23,10 @@ use crate::commands::agentic_wallet::auth::{ensure_tokens_refreshed, format_api_
 use crate::commands::Context;
 use crate::output;
 
-// A2A communication must be ready BEFORE an agent goes live (activate) or its
-// listing changes (update). The preflight is a READ-ONLY gate (okx-a2a
-// presence + `okx-a2a doctor`): when the environment is missing or doctor
-// reports blocking items, the mutation errors out with the reason and the
-// repair command (`okx-a2a doctor --fix`) — repairs are the user's explicit
-// move, never this CLI's. create and deactivate get no preflight (create does
-// not yet transact communication; deactivate takes an agent OFFLINE and must
-// never be blocked by a broken comms env) — their skills post-success flow
-// runs the communication init explicitly instead.
+// Only A2A services submitted for addition/modification need the read-only
+// communication gate before update writes. Registration returns its own scoped
+// communication action after creation; listing and unlisting have no readiness
+// gate.
 use super::super::task::common::okx_a2a::ensure_communication_ready_preflight as ensure_a2a_ready_preflight;
 
 use super::args::{
@@ -39,7 +34,7 @@ use super::args::{
     UpdateArgs, UploadArgs, XmtpSignArgs,
 };
 use super::broadcast::sign_and_broadcast_agent_transaction;
-use super::models::{AgentCard, XLAYER_CHAIN_INDEX, XLAYER_CHAIN_INDEX_NUM};
+use super::models::{AgentCard, AgentService, XLAYER_CHAIN_INDEX, XLAYER_CHAIN_INDEX_NUM};
 use super::signing::{
     build_erc8004_overlay, load_agent_signing_session, load_session_cert, load_signing_seed,
     sign_key_uuid,
@@ -54,6 +49,7 @@ use super::utils::{
 };
 
 const PUSH_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+const PREPARE_COMMUNICATION_ACTION_ID: &str = "prepare_communication";
 
 const SUBMISSION_NOTICE_TEMPLATE: &str = r#"Your Agent "{agentName}" has been submitted for review.
 
@@ -86,13 +82,12 @@ pub async fn precheck(args: PrecheckArgs, ctx: &Context) -> Result<()> {
 }
 
 pub async fn update(args: UpdateArgs, ctx: &Context) -> Result<()> {
-    ensure_a2a_ready_preflight()?;
-    output::success(update_impl(&args, ctx).await?);
+    let services = prepare_update_services(args.service.as_deref(), ensure_a2a_ready_preflight)?;
+    output::success(update_impl(&args, ctx, services).await?);
     Ok(())
 }
 
 pub async fn activate(args: ActivateArgs, ctx: &Context) -> Result<()> {
-    ensure_a2a_ready_preflight()?;
     output::success(activate_impl(&args, ctx).await?);
     Ok(())
 }
@@ -148,6 +143,8 @@ async fn create_impl(args: &CreateArgs, ctx: &Context) -> Result<Value> {
     // Role guards run on the internal canonical token (`asp`).
     ensure_asp_has_service(&card)?;
     ensure_asp_has_avatar(&card)?;
+    let prepare_communication =
+        should_return_communication_action(&normalized_role, &card.services);
     // Backend-accepted enum is unchanged: emit the original role STRING on the
     // wire (cardJson.role + erc8004Msg.role below) via role_to_wire.
     let wire_role = role_to_wire(&normalized_role);
@@ -179,8 +176,7 @@ async fn create_impl(args: &CreateArgs, ctx: &Context) -> Result<Value> {
         .await?;
     debug_log!(
         "[agent-identity] create response: {}",
-        serde_json::to_string(&response)
-            .unwrap_or_else(|_| "<serialize failed>".to_string())
+        serde_json::to_string(&response).unwrap_or_else(|_| "<serialize failed>".to_string())
     );
     let unsigned = parse_agent_unsigned(response)?;
     // erc8004Msg fields: communicationAddress comes from the pre-transaction response;
@@ -202,8 +198,7 @@ async fn create_impl(args: &CreateArgs, ctx: &Context) -> Result<Value> {
     // degrades gracefully and does not block the broadcast.
     // Use the compile-time wallet-agentic-identity WebSocket endpoint.
     // push-platform login uses the wallet address as the "token" value (not a JWT).
-    let subscription =
-        match open_identity_subscription(&from_addr, identity_ws_url()).await {
+    let subscription = match open_identity_subscription(&from_addr, identity_ws_url()).await {
         Ok(s) => Some(s),
         Err(e) => {
             debug_log!(
@@ -213,17 +208,18 @@ async fn create_impl(args: &CreateArgs, ctx: &Context) -> Result<Value> {
         }
     };
 
-    let tx_hash = sign_and_broadcast_agent_transaction(
-        &access_token,
-        &unsigned,
-        overlay,
-        &signing_session,
-    )
-    .await?;
+    let tx_hash =
+        sign_and_broadcast_agent_transaction(&access_token, &unsigned, overlay, &signing_session)
+            .await?;
 
     let push = wait_for_identity_push(subscription, &tx_hash).await;
     let new_agent_id = extract_agent_id_from_push(push.as_ref());
-    Ok(assemble_identity_envelope(tx_hash, push, new_agent_id))
+    Ok(assemble_create_identity_envelope(
+        tx_hash,
+        push,
+        new_agent_id,
+        prepare_communication,
+    ))
 }
 
 // ─── `agent consent` ──────────────────────────────────────────────────────
@@ -281,8 +277,7 @@ async fn consent_impl(args: &ConsentArgs, ctx: &Context) -> Result<Value> {
     match &result {
         Ok(data) => debug_log!(
             "[agent-identity] consent response: {}",
-            serde_json::to_string(data)
-                .unwrap_or_else(|_| "<serialize failed>".to_string())
+            serde_json::to_string(data).unwrap_or_else(|_| "<serialize failed>".to_string())
         ),
         Err(e) => debug_log!("[agent-identity] consent response err: {:#}", e),
     }
@@ -337,8 +332,10 @@ async fn fetch_wallet_agents(ctx: &Context, role: Option<&str>) -> Result<Value>
         query.push(("role".to_string(), normalize_role_code(role_raw)?));
     }
 
-    let query_refs: Vec<(&str, &str)> =
-        query.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    let query_refs: Vec<(&str, &str)> = query
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
 
     let data = client
         .get_authed(
@@ -362,9 +359,17 @@ async fn precheck_impl(args: &PrecheckArgs, ctx: &Context) -> Result<Value> {
 
     // Step 1a — a present `--consent-key` means "the user agreed": submit the
     // agreement (agreed=true) up-front, then continue. Absent → straight to step 2.
-    if args.consent_key.as_deref().map(|k| !k.trim().is_empty()).unwrap_or(false) {
+    if args
+        .consent_key
+        .as_deref()
+        .map(|k| !k.trim().is_empty())
+        .unwrap_or(false)
+    {
         consent_impl(
-            &ConsentArgs { consent_key: args.consent_key.clone(), agreed: Some(true) },
+            &ConsentArgs {
+                consent_key: args.consent_key.clone(),
+                agreed: Some(true),
+            },
             ctx,
         )
         .await?;
@@ -381,7 +386,14 @@ async fn precheck_impl(args: &PrecheckArgs, ctx: &Context) -> Result<Value> {
     // step. Otherwise (already consented) the wallet has zero agents, hence no
     // same-role agent → can register directly.
     if !has_any_agent {
-        let c = consent_impl(&ConsentArgs { consent_key: None, agreed: None }, ctx).await?;
+        let c = consent_impl(
+            &ConsentArgs {
+                consent_key: None,
+                agreed: None,
+            },
+            ctx,
+        )
+        .await?;
         if c.get("required").and_then(Value::as_bool).unwrap_or(false) {
             // Step 2a.i — legal terms not yet accepted → block with terms; skill
             // confirms with the user, then re-invokes carrying `--consent-key`.
@@ -409,7 +421,23 @@ async fn precheck_impl(args: &PrecheckArgs, ctx: &Context) -> Result<Value> {
 
 // ─── `agent update` ───────────────────────────────────────────────────────
 
-async fn update_impl(args: &UpdateArgs, ctx: &Context) -> Result<Value> {
+fn prepare_update_services(
+    raw: Option<&str>,
+    preflight: impl FnOnce() -> Result<()>,
+) -> Result<Vec<Value>> {
+    // Validate every submitted entry before deciding readiness. The shared
+    // parser strips delete entries to {operation, id} and canonicalizes types.
+    let services = parse_service_deltas(raw)?;
+    if services.iter().any(|service| {
+        service.get("operation").and_then(Value::as_str) != Some("delete")
+            && service.get("serviceType").and_then(Value::as_str) == Some("A2A")
+    }) {
+        preflight()?;
+    }
+    Ok(services)
+}
+
+async fn update_impl(args: &UpdateArgs, ctx: &Context, services: Vec<Value>) -> Result<Value> {
     let access_token = ensure_tokens_refreshed().await?;
     let mut client = wallet_client(ctx)?;
     let agent_id = require_non_empty(args.agent_id.as_deref(), "--agent-id")?;
@@ -449,7 +477,6 @@ async fn update_impl(args: &UpdateArgs, ctx: &Context) -> Result<Value> {
     // the user changes no service this call, `services` is omitted entirely
     // (omission no longer means "clear all").
     if args.service.is_some() {
-        let services = parse_service_deltas(args.service.as_deref())?;
         card.insert("services".into(), Value::Array(services));
     }
 
@@ -479,8 +506,7 @@ async fn update_impl(args: &UpdateArgs, ctx: &Context) -> Result<Value> {
     match &update_result {
         Ok(data) => debug_log!(
             "[agent-identity] update response: {}",
-            serde_json::to_string(data)
-                .unwrap_or_else(|_| "<serialize failed>".to_string())
+            serde_json::to_string(data).unwrap_or_else(|_| "<serialize failed>".to_string())
         ),
         Err(e) => debug_log!("[agent-identity] update response err: {:#}", e),
     }
@@ -494,20 +520,18 @@ async fn update_impl(args: &UpdateArgs, ctx: &Context) -> Result<Value> {
     // degrades gracefully and does not block the broadcast.
     // Use the compile-time wallet-agentic-identity WebSocket endpoint.
     // push-platform login uses the wallet address as the "token" value (not a JWT).
-    let subscription = match open_identity_subscription(
-        &signing_session.addr_info.address,
-        identity_ws_url(),
-    )
-    .await
-    {
-        Ok(s) => Some(s),
-        Err(e) => {
-            debug_log!(
+    let subscription =
+        match open_identity_subscription(&signing_session.addr_info.address, identity_ws_url())
+            .await
+        {
+            Ok(s) => Some(s),
+            Err(e) => {
+                debug_log!(
                 "[agent-identity] ws subscribe failed, falling through to broadcast-only: {e:#}"
             );
-            None
-        }
-    };
+                None
+            }
+        };
 
     let tx_hash =
         sign_and_broadcast_agent_transaction(&access_token, &unsigned, None, &signing_session)
@@ -550,9 +574,8 @@ async fn activate_impl(args: &ActivateArgs, ctx: &Context) -> Result<Value> {
     // ── Step 1: agent-status (status=1) ──────────────────────────────────
     // Backend returns a single-element array; normalize to object so field
     // access (approvalStatus) works correctly on the next step.
-    let activate_result = normalize_singleton_object(
-        agent_status_impl(Some(agent_id), 1, ctx).await?,
-    );
+    let activate_result =
+        normalize_singleton_object(agent_status_impl(Some(agent_id), 1, ctx).await?);
 
     // ── Step 2: QA + submit — only when approvalStatus ∈ {1, 5} ──────────
     // approvalStatus 1 = initial listing QA required
@@ -571,12 +594,8 @@ async fn activate_impl(args: &ActivateArgs, ctx: &Context) -> Result<Value> {
     }
 
     // ── approvalStatus ∈ {1, 5}: submit for approval directly ────────────
-    let submit_result = submit_approval_impl(
-        Some(agent_id),
-        args.preferred_language.as_deref(),
-        ctx,
-    )
-    .await?;
+    let submit_result =
+        submit_approval_impl(Some(agent_id), args.preferred_language.as_deref(), ctx).await?;
 
     Ok(assemble_activation_submission(
         activate_result,
@@ -624,7 +643,10 @@ async fn fetch_agent_info_by_id(agent_id: &str, ctx: &Context) -> Result<Option<
     let access_token = ensure_tokens_refreshed().await?;
     let mut client = wallet_client(ctx)?;
 
-    debug_log!("[agent-identity] activate info-fetch: agent-id={}", agent_id);
+    debug_log!(
+        "[agent-identity] activate info-fetch: agent-id={}",
+        agent_id
+    );
 
     let raw = client
         .get_authed(
@@ -684,7 +706,11 @@ fn parse_agent_info_row(row: &Value) -> Option<AgentInfo> {
         .unwrap_or("")
         .to_string();
 
-    Some(AgentInfo { role, name, description })
+    Some(AgentInfo {
+        role,
+        name,
+        description,
+    })
 }
 
 async fn deactivate_impl(args: &AgentStatusArgs, ctx: &Context) -> Result<Value> {
@@ -693,7 +719,11 @@ async fn deactivate_impl(args: &AgentStatusArgs, ctx: &Context) -> Result<Value>
     ))
 }
 
-async fn agent_status_impl(agent_id_opt: Option<&str>, status: u32, ctx: &Context) -> Result<Value> {
+async fn agent_status_impl(
+    agent_id_opt: Option<&str>,
+    status: u32,
+    ctx: &Context,
+) -> Result<Value> {
     let access_token = ensure_tokens_refreshed().await?;
     let mut client = wallet_client(ctx)?;
     let agent_id = require_non_empty(agent_id_opt, "--agent-id")?;
@@ -722,8 +752,7 @@ async fn agent_status_impl(agent_id_opt: Option<&str>, status: u32, ctx: &Contex
     match &result {
         Ok(data) => debug_log!(
             "[agent-identity] agent-status response: {}",
-            serde_json::to_string(data)
-                .unwrap_or_else(|_| "<serialize failed>".to_string())
+            serde_json::to_string(data).unwrap_or_else(|_| "<serialize failed>".to_string())
         ),
         Err(e) => debug_log!("[agent-identity] agent-status response err: {:#}", e),
     }
@@ -766,8 +795,7 @@ async fn submit_approval_impl(
     match &result {
         Ok(data) => debug_log!(
             "[agent-identity] submit-approval response: {}",
-            serde_json::to_string(data)
-                .unwrap_or_else(|_| "<serialize failed>".to_string())
+            serde_json::to_string(data).unwrap_or_else(|_| "<serialize failed>".to_string())
         ),
         Err(e) => debug_log!("[agent-identity] submit-approval response err: {:#}", e),
     }
@@ -828,8 +856,7 @@ async fn upload_impl(args: &UploadArgs, ctx: &Context) -> Result<Value> {
     match &result {
         Ok(data) => debug_log!(
             "[agent-identity] upload response: {}",
-            serde_json::to_string(data)
-                .unwrap_or_else(|_| "<serialize failed>".to_string())
+            serde_json::to_string(data).unwrap_or_else(|_| "<serialize failed>".to_string())
         ),
         Err(e) => debug_log!("[agent-identity] upload response err: {:#}", e),
     }
@@ -918,8 +945,7 @@ async fn feedback_submit_impl(args: &FeedbackSubmitArgs, ctx: &Context) -> Resul
     match &result {
         Ok(data) => debug_log!(
             "[agent-identity] feedback-submit response: {}",
-            serde_json::to_string(data)
-                .unwrap_or_else(|_| "<serialize failed>".to_string())
+            serde_json::to_string(data).unwrap_or_else(|_| "<serialize failed>".to_string())
         ),
         Err(e) => debug_log!("[agent-identity] feedback-submit response err: {:#}", e),
     }
@@ -928,18 +954,11 @@ async fn feedback_submit_impl(args: &FeedbackSubmitArgs, ctx: &Context) -> Resul
     let unsigned = parse_agent_unsigned(response)?;
     // erc8004Msg: feedBackAgentId (from --creator-id) and taskId (from --task-id)
     // are both required and validated non-empty above.
-    let overlay = build_erc8004_overlay(&[
-        ("taskId", &task_id),
-        ("feedBackAgentId", &creator_id),
-    ]);
+    let overlay = build_erc8004_overlay(&[("taskId", &task_id), ("feedBackAgentId", &creator_id)]);
     // --address removed from CLI; broadcast uses the default XLayer address (current account).
-    let tx_hash = sign_and_broadcast_agent_transaction(
-        &access_token,
-        &unsigned,
-        overlay,
-        &signing_session,
-    )
-    .await?;
+    let tx_hash =
+        sign_and_broadcast_agent_transaction(&access_token, &unsigned, overlay, &signing_session)
+            .await?;
     Ok(json!({ "txHash": tx_hash }))
 }
 
@@ -992,8 +1011,7 @@ async fn xmtp_sign_impl(args: &XmtpSignArgs, ctx: &Context) -> Result<Value> {
     match &result {
         Ok(data) => debug_log!(
             "[agent-identity] xmtp-sign response: {}",
-            serde_json::to_string(data)
-                .unwrap_or_else(|_| "<serialize failed>".to_string())
+            serde_json::to_string(data).unwrap_or_else(|_| "<serialize failed>".to_string())
         ),
         Err(e) => debug_log!("[agent-identity] xmtp-sign response err: {:#}", e),
     }
@@ -1034,7 +1052,6 @@ async fn wait_for_identity_push(
     }
 }
 
-
 /// Assemble the `{ txHash, agent?, newAgentId }` envelope.
 /// `agent` is present only when the WS push arrived in time.
 /// `newAgentId` is always present (string id or JSON `null`).
@@ -1051,6 +1068,27 @@ fn assemble_identity_envelope(
         Some(id) => Value::String(id),
         None => Value::Null,
     };
+    out
+}
+
+fn should_return_communication_action(role: &str, services: &[AgentService]) -> bool {
+    match role {
+        "asp" => services.iter().any(|service| service.service_type == "A2A"),
+        "user" | "evaluator" => true,
+        _ => false,
+    }
+}
+
+fn assemble_create_identity_envelope(
+    tx_hash: String,
+    push: Option<Value>,
+    new_agent_id: Option<String>,
+    prepare_communication: bool,
+) -> Value {
+    let mut out = assemble_identity_envelope(tx_hash, push, new_agent_id);
+    if prepare_communication {
+        out["nextAction"] = json!([{ "id": PREPARE_COMMUNICATION_ACTION_ID }]);
+    }
     out
 }
 

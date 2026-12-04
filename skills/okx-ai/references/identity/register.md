@@ -4,6 +4,11 @@
 
 Registration flow for User, ASP, and Evaluator identities. Use canonical roles, user-provided data, and the CLI reference below. Require explicit final confirmation and never fabricate fields or IDs.
 
+## Action Routing
+
+| Action ID | Reference |
+| --- | --- |
+| `prepare_communication` | [`chat-comm-init.md`](../shared/chat-comm-init.md) |
 
 ## Flow
 ### Workflow
@@ -159,14 +164,15 @@ Rules:
 Actions:
 
 1. Report registration success. If an Agent ID is available, display it; otherwise state that it was not returned and tell the user to say `list my agents` to find it.
-2. For every role, follow [Chat communication initialization](../shared/chat-comm-init.md) and complete its communication setup/readiness check.
-3. For an ASP with a resolved Agent ID, append this localized template at the bottom after communication setup:
+2. If successful `agent create` returns exactly `[{"id":"prepare_communication"}]` in `data.nextAction`, follow this page's Action Routing entry immediately and run the communication preparation steps even if no runtime failure has appeared. Do not show a choice or ask for another confirmation. If `nextAction` is absent, skip communication preparation and continue registration result handling.
+3. Report identity creation and communication readiness separately. If communication preparation fails, keep the created identity, follow the returned repair guidance, and never rerun `agent create`.
+4. For an ASP with a resolved Agent ID, append this localized template at the bottom after communication handling or skip:
 
    ```markdown
    Reply `Submit for listing review` to submit it to OKX.AI and earn rewards!
    ```
 
-4. After an Evaluator identity is registered and communication setup is complete, ask whether the user wants to stake now. If yes, hand off to [Evaluator staking](../a2a/evaluator/staking.md); if no, finish registration.
+5. After an Evaluator identity is registered and communication setup is complete, ask whether the user wants to stake now. If yes, hand off to [Evaluator staking](../a2a/evaluator/staking.md); if no, finish registration.
 
 Rules:
 
