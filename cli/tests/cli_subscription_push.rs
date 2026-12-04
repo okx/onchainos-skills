@@ -38,10 +38,74 @@
 //!   - The fixture is resolved relative to `CARGO_MANIFEST_DIR` and passed as an
 //!     absolute path via `ONCHAINOS_TEST_MOCK_GROUPS_FILE`.
 
+#![cfg(unix)]
+
 mod common;
 
+use assert_cmd::Command;
 use common::{fresh_home, onchainos, parse_stdout_json, scrubbed};
 use serde_json::Value;
+use std::os::unix::fs::PermissionsExt;
+use std::process::Output;
+
+// A real PATH-resolved stub, rather than a production version bypass.
+fn version_cli(script: &str) -> (common::TestHome, Command) {
+    let (dir, _) = fresh_home("subscription_push_version_stub");
+    let executable = dir.path().join("okx-a2a");
+    std::fs::write(
+        &executable,
+        format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$PROBE_LOG\"\n{script}\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = onchainos();
+    let path = std::env::join_paths(std::iter::once(dir.path().to_path_buf()).chain(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+    ))
+    .unwrap();
+    command
+        .env("PATH", path)
+        .env("PROBE_LOG", dir.path().join("calls"));
+    (dir, command)
+}
+
+fn supported_cli() -> (common::TestHome, Command) {
+    version_cli("printf '0.2.20\\n'")
+}
+
+fn push_args(command: &mut Command) -> &mut Command {
+    command
+        .env("ONCHAINOS_TEST_MOCK_SUBSCRIPTION_PUSH", "1")
+        .env("ONCHAINOS_TEST_MOCK_GROUPS_JSON", r#"{"conversations":[]}"#)
+        .env("ONCHAINOS_SKIP_A2A_PREFLIGHT", "1")
+        .args([
+            "agent",
+            "subscription-push",
+            "--agent-id",
+            "agent-1",
+            "--service-id",
+            "svc-1",
+            "--content",
+            "hello",
+        ])
+}
+
+fn assert_version_failure(output: &Output, reason: &str) {
+    assert!(!output.status.success());
+    let result = parse_stdout_json(output);
+    assert_eq!(result["ok"], false, "{result}");
+    let error = result["error"].as_str().unwrap();
+    for expected in ["0.2.20", "npm install -g @okxweb3/a2a-node@latest", reason] {
+        assert!(error.contains(expected), "{error:?} missing {expected:?}");
+    }
+}
+
+fn assert_one_probe(dir: &common::TestHome) {
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("calls")).unwrap(),
+        "--version\n"
+    );
+}
 
 /// Absolute path to the shared groups fixture, resolved from the crate manifest
 /// dir so the test is independent of the process working directory.
@@ -72,7 +136,8 @@ fn result_conversation_ids(result: &Value) -> Vec<String> {
 //   success JSON on stdout (so no `"ok":true`), and therefore no send.
 #[test]
 fn push_01_fail_closed_missing_agent_id() {
-    let output = onchainos()
+    let (_stub, mut command) = supported_cli();
+    let output = command
         .env("ONCHAINOS_TEST_MOCK_SUBSCRIPTION_PUSH", "1")
         .args([
             "agent",
@@ -105,7 +170,8 @@ fn push_01_fail_closed_missing_agent_id() {
 //   No conversations to fan out to → exit 0 with a well-formed zero envelope.
 #[test]
 fn push_02_empty_targets() {
-    let output = onchainos()
+    let (_stub, mut command) = supported_cli();
+    let output = command
         .env("ONCHAINOS_TEST_MOCK_SUBSCRIPTION_PUSH", "1")
         .env("ONCHAINOS_TEST_MOCK_GROUPS_JSON", r#"{"conversations":[]}"#)
         .args([
@@ -160,7 +226,8 @@ fn push_02_empty_targets() {
 #[test]
 fn push_03_dedup_isolate_parallel() {
     let fixture = groups_fixture_path();
-    let output = onchainos()
+    let (_stub, mut command) = supported_cli();
+    let output = command
         .env("ONCHAINOS_TEST_MOCK_SUBSCRIPTION_PUSH", "1")
         .env(
             "ONCHAINOS_TEST_MOCK_GROUPS_FILE",
@@ -229,7 +296,8 @@ fn push_03_dedup_isolate_parallel() {
 #[test]
 fn push_04_partial_failure() {
     let fixture = groups_fixture_path();
-    let output = onchainos()
+    let (_stub, mut command) = supported_cli();
+    let output = command
         .env("ONCHAINOS_TEST_MOCK_SUBSCRIPTION_PUSH", "1")
         .env(
             "ONCHAINOS_TEST_MOCK_GROUPS_FILE",
@@ -304,7 +372,8 @@ fn push_04_partial_failure() {
 //   non-zero exit with no success envelope and no send.
 #[test]
 fn push_05_unparseable_fail_closed() {
-    let output = onchainos()
+    let (_stub, mut command) = supported_cli();
+    let output = command
         .env("ONCHAINOS_TEST_MOCK_SUBSCRIPTION_PUSH", "1")
         .env("ONCHAINOS_TEST_MOCK_GROUPS_JSON", r#"{"unexpected":true}"#)
         .args([
@@ -340,7 +409,8 @@ fn push_05_unparseable_fail_closed() {
 //   observable here because the mock embeds the agent_id it received into `messageId`.
 #[test]
 fn push_06_agent_id_is_trimmed_before_reaching_a2a() {
-    let output = onchainos()
+    let (_stub, mut command) = supported_cli();
+    let output = command
         .env("ONCHAINOS_TEST_MOCK_SUBSCRIPTION_PUSH", "1")
         .env(
             "ONCHAINOS_TEST_MOCK_GROUPS_JSON",
@@ -388,7 +458,8 @@ fn push_06_agent_id_is_trimmed_before_reaching_a2a() {
 #[test]
 fn push_07_content_is_not_trimmed_when_sent_to_a2a() {
     let padded_content = "  hello subscribers  \n";
-    let output = onchainos()
+    let (_stub, mut command) = supported_cli();
+    let output = command
         .env("ONCHAINOS_TEST_MOCK_SUBSCRIPTION_PUSH", "1")
         .env(
             "ONCHAINOS_TEST_MOCK_GROUPS_JSON",
@@ -435,7 +506,8 @@ fn push_07_content_is_not_trimmed_when_sent_to_a2a() {
 #[test]
 fn push_08_audit_tags_use_trimmed_identifiers() {
     let (_tmp, home) = fresh_home("cli_subscription_push_audit");
-    let output = scrubbed(&mut onchainos(), &home)
+    let (_stub, mut command) = supported_cli();
+    let output = scrubbed(&mut command, &home)
         .env("ONCHAINOS_TEST_MOCK_SUBSCRIPTION_PUSH", "1")
         .env(
             "ONCHAINOS_TEST_MOCK_GROUPS_JSON",
@@ -489,4 +561,144 @@ fn push_08_audit_tags_use_trimmed_identifiers() {
             .any(|a| a.starts_with("agentId=  ") || a.starts_with("serviceId=  ")),
         "audit args must not carry the raw whitespace-padded identifiers, got: {args:?}"
     );
+}
+
+#[test]
+fn version_gate_supported_versions_probe_once_even_with_zero_groups() {
+    for version in [
+        "0.2.20",
+        "0.2.20+build.1",
+        "0.2.21",
+        "0.2.21-beta.1",
+        "0.3.0-beta.1",
+        "1.0.0",
+    ] {
+        let (stub, mut command) = version_cli("printf '%s\\n' \"$TEST_VERSION\"");
+        let output = push_args(&mut command)
+            .env("TEST_VERSION", version)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{version}: {:?}", output);
+        assert_eq!(parse_stdout_json(&output)["conversationCount"], 0);
+        assert_one_probe(&stub);
+    }
+}
+
+#[test]
+fn version_gate_rejects_old_and_invalid_output_before_group_lookup() {
+    for version in [
+        "0.2.18",
+        "0.2.9",
+        "0.2.20-beta.1",
+        "0.2.20-rc.1",
+        "00.2.20",
+        "0.2.020",
+        "0.2.21-beta.01",
+        "0.2",
+        "",
+        "garbage",
+        "0.2.20\n0.2.21",
+        "0.2.20\n",
+        "0.2.20+a+b",
+    ] {
+        let (stub, mut command) = version_cli("printf '%s\\n' \"$TEST_VERSION\"");
+        let output = push_args(&mut command)
+            .env("TEST_VERSION", version)
+            // If group lookup were reached, this invalid fixture would produce a different error.
+            .env("ONCHAINOS_TEST_MOCK_GROUPS_JSON", "not JSON")
+            .output()
+            .unwrap();
+        assert_version_failure(
+            &output,
+            if ["0.2.18", "0.2.9", "0.2.20-beta.1", "0.2.20-rc.1"].contains(&version) {
+                version
+            } else {
+                "unverifiable"
+            },
+        );
+        assert_one_probe(&stub);
+    }
+}
+
+#[test]
+fn version_gate_nonzero_exit_rejects_plausible_supported_stdout() {
+    let (stub, mut command) = version_cli("printf '0.2.20\\n'; exit 7");
+    let output = push_args(&mut command).output().unwrap();
+    assert_version_failure(&output, "exited unsuccessfully");
+    assert_one_probe(&stub);
+}
+
+#[test]
+fn version_gate_missing_executable_is_actionable() {
+    let (stub, mut command) = supported_cli();
+    command.env("PATH", stub.path());
+    std::fs::remove_file(stub.path().join("okx-a2a")).unwrap();
+    let output = push_args(&mut command).output().unwrap();
+    assert_version_failure(&output, "unverifiable");
+    assert!(!stub.path().join("calls").exists());
+}
+
+#[test]
+fn version_gate_invalid_and_missing_arguments_never_probe() {
+    for (agent, service, content) in [
+        ("", "svc", "hi"),
+        ("agent", " ", "hi"),
+        ("agent", "svc", "\t "),
+    ] {
+        let (stub, mut command) = supported_cli();
+        let output = command
+            .args([
+                "agent",
+                "subscription-push",
+                "--agent-id",
+                agent,
+                "--service-id",
+                service,
+                "--content",
+                content,
+            ])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(!stub.path().join("calls").exists());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("Upgrade with"));
+    }
+    let (stub, mut command) = supported_cli();
+    let output = command
+        .args(["agent", "subscription-push", "--agent-id", "agent"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!stub.path().join("calls").exists());
+}
+
+#[test]
+fn version_gate_bounds_running_process_and_descendant_pipe_collection() {
+    for script in ["exec sleep 8", "sleep 8 & printf '0.2.20\\n'; exit 0"] {
+        let (stub, mut command) = version_cli(script);
+        let start = std::time::Instant::now();
+        let output = push_args(&mut command).output().unwrap();
+        assert_version_failure(&output, "timed out after 3 seconds");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "elapsed {:?}",
+            start.elapsed()
+        );
+        assert_one_probe(&stub);
+    }
+}
+
+#[test]
+fn version_gate_bounds_stdout_and_stderr_floods() {
+    for script in [
+        "while :; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'; done",
+        "printf '0.2.20\\n'; while :; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' >&2; done",
+    ] {
+        let (stub, mut command) = version_cli(script);
+        let start = std::time::Instant::now();
+        let output = push_args(&mut command).output().unwrap();
+        assert_version_failure(&output, "output exceeded");
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        assert_one_probe(&stub);
+    }
 }

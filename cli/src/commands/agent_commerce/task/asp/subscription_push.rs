@@ -2,13 +2,14 @@
 //!
 //! Publish semantics (fail-closed, no retry):
 //!   1. Validate agentId / serviceId / content BEFORE any HTTP or transport.
+//!      Probe okx-a2a --version once (3-second budget); require SemVer >= 0.2.20.
 //!   2. Fetch the Service's Shared Groups via `listGroupsByService` (JWT + agenticId).
 //!      `serviceId` is used ONLY for this query (plus local audit tags) — it is never passed to
 //!      the A2A transport and never enters the XMTP envelope.
 //!   3. Keep only conversations that are addressable (non-empty conversationId, status
 //!      Active/Full), isolate the rest, and dedup by conversationId. Every isolated or
 //!      duplicate entry increments `skippedCount` and is never sent to.
-//!   4. If there are zero unique targets, return a zero-target success WITHOUT calling A2A.
+//!   4. If there are zero unique targets, return a zero-target success WITHOUT sending via A2A.
 //!      Otherwise call `okx-a2a subscription-push` EXACTLY ONCE for the whole batch — every
 //!      deduped conversationId is passed as a repeated `--conversation-id` flag. OnchainOS does
 //!      NOT fan out per-conversationId itself; the A2A binary owns the Group-only check and the
@@ -22,6 +23,9 @@
 //! Shared-Group conversations via the dedicated `okx-a2a subscription-push` command. OnchainOS
 //! does not construct the XMTP envelope (`msgType=a2a-subscription-push`, …) — that is entirely
 //! the A2A binary's responsibility.
+
+#[path = "subscription_push_version.rs"]
+mod version;
 
 use anyhow::{anyhow, bail, Result};
 use serde_json::{json, Value};
@@ -376,6 +380,7 @@ pub async fn handle_subscription_push(
 ) -> Result<()> {
     // ── 1. Fail-closed validation (before any HTTP / transport) ──
     validate_inputs(agent_id, service_id, content)?;
+    version::ensure_supported().await?;
 
     // Normalize identifiers ONCE, right after validation, by shadowing the raw parameters.
     // Every downstream use — the group query, the agenticId header, `--my-agent-id`, and the
@@ -398,7 +403,7 @@ pub async fn handle_subscription_push(
     // ── 3. Parse / keep / isolate / dedup ──
     let (targets, skipped) = select_targets(&data)?;
 
-    // ── 4. Zero unique targets → success with no A2A call ──
+    // ── 4. Zero unique targets → success with no A2A send ──
     if targets.is_empty() {
         audit::log(
             "cli",

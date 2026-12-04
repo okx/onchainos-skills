@@ -42,6 +42,168 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
 
+// Real CLI dispatch with an isolated communication executable and no wallet.
+// The auth error is a deliberate boundary: no remote mutation can be sent.
+#[cfg(unix)]
+mod asp_a2a_readiness {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn invoke(
+        args: &[&str],
+        doctor_report: &str,
+        version_exit: &str,
+    ) -> (std::process::Output, String) {
+        let (_home, dir) = fresh_home("cli_agent_asp_a2a");
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let executable = bin_dir.join("okx-a2a");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> "$A2A_TEST_LOG"
+if [ "$1" = "--version" ]; then
+    exit "$A2A_TEST_VERSION_EXIT"
+fi
+printf '%s\n' "$A2A_TEST_REPORT"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let log = dir.join("probe.log");
+        let mut cmd = onchainos();
+        scrubbed(&mut cmd, &dir)
+            .env("PATH", &bin_dir)
+            .env_remove("ONCHAINOS_SKIP_A2A_PREFLIGHT")
+            .env("A2A_TEST_LOG", &log)
+            .env("A2A_TEST_VERSION_EXIT", version_exit)
+            .env("A2A_TEST_REPORT", doctor_report);
+        let output = cmd.args(args).output().expect("run isolated ASP command");
+        let calls = fs::read_to_string(log).unwrap_or_default();
+        assert_eq!(parse_stdout_json(&output)["ok"], false);
+        (output, calls)
+    }
+
+    fn a2mcp(operation: &str) -> String {
+        let mut service = serde_json::json!({
+            "operation": operation, "serviceName":"HTTP service",
+            "serviceDescription":"Fetch data", "serviceType":"A2MCP", "fee":"0.1",
+            "endpoint":"https://example.com/service", "reqType":"HTTP", "method":"GET"
+        });
+        if operation == "update" {
+            service["id"] = serde_json::json!(7);
+        }
+        serde_json::json!([service, {"operation":"delete", "id":8, "serviceType":"A2A"}])
+            .to_string()
+    }
+
+    #[test]
+    fn asp_a2a_update_skips_unmodified_deleted_and_a2mcp_services() {
+        for service in [
+            None,
+            Some("[]".to_string()),
+            Some(r#"[{"operation":"delete","id":7,"serviceType":"A2A"}]"#.to_string()),
+            Some(a2mcp("create")),
+            Some(a2mcp("update")),
+        ] {
+            let mut args = vec!["agent", "update", "--agent-id", "7", "--name", "New name"];
+            if let Some(service) = service.as_deref() {
+                args.extend(["--service", service]);
+            }
+            let (output, calls) = invoke(&args, r#"{"ready":false}"#, "1");
+            assert!(calls.is_empty(), "unexpected communication calls: {calls}");
+            assert_error_contains(&output, &["login"]);
+        }
+    }
+
+    #[test]
+    fn asp_a2a_update_preserves_block_ready_and_unverifiable_paths() {
+        for operation in ["create", "update"] {
+            let mut service = serde_json::json!({"operation":operation,
+                "serviceName":"Signals", "serviceDescription":"Provides signals",
+                "serviceType":" a2a ", "fee":"0.1"});
+            if operation == "update" {
+                service["id"] = serde_json::json!(7);
+            }
+            let raw = serde_json::json!([service, {"operation":"delete","id":8}]).to_string();
+            for (report, version_exit, expected, warning) in [
+                (
+                    r#"{"ready":false,"userMessage":"test unavailable"}"#,
+                    "0",
+                    "test unavailable",
+                    false,
+                ),
+                (r#"{"ready":true}"#, "0", "login", false),
+                ("not-json", "0", "login", true),
+                (r#"{}"#, "0", "login", true),
+                (r#"{"ready":true}"#, "1", "active Node environment", false),
+            ] {
+                let (output, calls) = invoke(
+                    &["agent", "update", "--agent-id", "7", "--service", &raw],
+                    report,
+                    version_exit,
+                );
+                assert_error_contains(&output, &[expected]);
+                assert_eq!(
+                    calls,
+                    if version_exit == "0" {
+                        "--version\ndoctor --json\n"
+                    } else {
+                        "--version\n"
+                    }
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&output.stderr).contains("could not be verified"),
+                    warning
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn asp_a2a_update_invalid_types_fail_before_probe_or_auth() {
+        for kind in [None, Some(""), Some("unknown")] {
+            let mut service = serde_json::json!({"operation":"create", "serviceName":"Signals", "serviceDescription":"Provides signals", "fee":"0.1"});
+            if let Some(kind) = kind {
+                service["serviceType"] = serde_json::json!(kind);
+            }
+            let raw = serde_json::json!([service]).to_string();
+            let (output, calls) = invoke(
+                &["agent", "update", "--agent-id", "7", "--service", &raw],
+                "",
+                "1",
+            );
+            assert_error_contains(&output, &["serviceType"]);
+            assert!(calls.is_empty());
+        }
+    }
+
+    #[test]
+    fn asp_a2a_listing_skips_probe_and_keeps_argument_and_auth_guards() {
+        let (output, calls) = invoke(
+            &[
+                "agent",
+                "activate",
+                "--agent-id",
+                "7",
+                "--preferred-language",
+                "en",
+            ],
+            "",
+            "1",
+        );
+        assert_error_contains(&output, &["login"]);
+        assert!(calls.is_empty());
+        let (output, calls) = invoke(
+            &["agent", "activate", "--preferred-language", "en"],
+            "",
+            "1",
+        );
+        assert_error_contains(&output, &["--agent-id"]);
+        assert!(calls.is_empty());
+    }
+}
+
 #[test]
 fn lifecycle_command_is_registered() {
     let output = onchainos()
