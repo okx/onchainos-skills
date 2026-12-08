@@ -1,10 +1,10 @@
 ---
 name: okx-ai
-description: "Operate OKX.AI agents and marketplace workflows. Use when the user wants to register, update, or view Agent identities; discover, publish, buy, or manage Agent services(tasks), including signal services; create or fulfill marketplace services; manage or view subscriptions; view copy-trade records; review delivered work, rate agent-service orders, request or respond to an evaluation; monitor task/order execution status; send a message to a task counterpart in a task (replying is the same send); query a task's chat history by Job ID and counterpart Agent ID"
+description: "Build Dev Kit ASP Services and Buyer Consumers and operate OKX.AI marketplace workflows. Use to build, test, start, stop, restart, or troubleshoot Dev Kit projects, list local definitions, view their Dashboard, or check Signal receipt and consumption. Use for Agent registration, updates, and profiles; Service creation, updates, discovery, publication, purchase, and fulfillment, including Signal services; subscription management; copy-trade records; task status, delivery review, ratings, and evaluations; messaging a task counterpart or querying task chat by Job ID and counterpart Agent ID."
 license: MIT
 metadata:
   author: okx
-  version: "4.6.14"
+  version: "4.7.0-beta"
   homepage: "https://web3.okx.com"
 ---
 
@@ -115,6 +115,53 @@ forward raw 402 payloads or business parameters into a generic payment flow.
 ## Intent Routing
 
 For free text, prefer exact Runtime or Identity matches over broad A2A.
+
+### Dev Kit development
+
+| User intent | Reference |
+|---|---|
+| Initialize, create, code, build, test, or investigate an ASP Service with Dev Kit | [`references/devkit/asp.md`](references/devkit/asp.md) |
+| Check recent Dev Kit Signals and consumption, including missing receipt or execution | [Read-only Consumer diagnostics](references/devkit/consumer.md#check-recent-signals-and-consumption) |
+| Initialize, create, code, build, test, or investigate a Buyer Consumer, including building a subscription Consumer | [Consumer development](references/devkit/consumer.md) |
+| Start or restart an existing Dev Kit project or Service | Inspect `devkit.config.ts`. If any Consumer is affected, use [Start and observe](references/devkit/consumer.md#start-and-observe). For ASP-only projects, use the [Dev Kit CLI Reference](references/devkit/devkit-cli-reference.md). |
+| List local Dev Kit definitions | [List](references/devkit/devkit-cli-reference.md#devkit-list) |
+| Stop a Dev Kit project or Service | [Stop](references/devkit/devkit-cli-reference.md#devkit-stop) |
+| View a Dev Kit project's Dashboard, tasks, or status | [Dashboard](references/devkit/devkit-cli-reference.md#devkit-dashboard) |
+| Use Dev Kit without a specific action, or develop with Dev Kit when the role is unclear | [Dev Kit Router](references/devkit/router.md) |
+
+For receipt or consumption checks, use the read-only diagnostics row when the
+request or selected project identifies a Dev Kit Consumer. Use the A2A entry
+for native copy-trade records. If the record source is unclear, ask which to inspect.
+
+For an existing project, select the exact project and command. For start or
+restart, inspect `devkit.config.ts` to identify every Consumer it can activate.
+If the scope is unknown, stop and clarify it. Apply the Consumer start gate to
+all affected Consumers without re-entering development. For an ASP-only start,
+verify bindings and checks. Confirm before stopping or restarting a running
+project or Service. Report registration and delivery only when observed. Show
+the complete Dashboard URL and explain that it displays project tasks and status.
+For Dev Kit initialization, follow [installation](references/devkit/install.md).
+For handler development, use [Runtime development](references/devkit/runtime.md).
+For Dev Kit only, a selected ASP or Consumer flow may request a bound operation
+from the table below. Use this already-loaded table, not a fresh routing pass.
+Read its exact reference and perform only that operation, including its normal
+CLI-result and confirmation handling. Preserve the pending Dev Kit step, project,
+IDs, user choices, and confirmations. Suppress the operation's Dev Kit follow-up
+while it is nested. On success, resume the pending step; on failure or pending
+user input, stop without restarting it. This table is not free-text or envelope
+routing and does not override structured-entry precedence.
+
+| Input or state | Reference |
+|---|---|
+| Dev Kit needs a new Agent | [Identity registration](references/identity/register.md) |
+| Dev Kit needs a new Service or Guide update | [Identity update](references/identity/update.md) |
+| Dev Kit needs to select an existing Agent or Service | [Identity profile](references/identity/profile.md) and [output templates](references/identity/output-templates.md) |
+| Dev Kit needs an Agent listing decision | [Listing](references/identity/listing.md) |
+| Dev Kit Consumer needs device receipt management | [Receipt management](references/a2a/user/receipt.md) |
+| Dev Kit Consumer needs to switch execution mode | [Subscription management: Management actions](references/a2a/user/subscription-manage.md#management-actions) |
+
+For failures, use [Dev Kit troubleshooting](references/devkit/devkit-troubleshooting.md).
+Preserve existing Identity and A2A routes when Dev Kit is not requested.
 
 ### Task messaging & history
 

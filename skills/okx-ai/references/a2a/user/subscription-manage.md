@@ -31,6 +31,21 @@ confirmation and immediately before entering that watch, render the localized
 copy-trade status reminder in §Copy-trade status reminder. This is a
 user-visible reminder, not part of the offline-delivery preference question.
 
+### Dev Kit Consumer follow-up
+
+After the initial watch handoff, when the user asks to build or run an automatic
+Consumer for this selected subscription, enter [Dev Kit Consumer development](../../devkit/consumer.md)
+with the confirmed Job, Buyer, Provider and Service identifiers. Do not delay the
+initial watch or change the offline-delivery preference flow above.
+
+### Existing subscription Dev Kit choice
+
+When the user requests Dev Kit Consumer development for a selected Active buyer
+subscription, follow [Consumer development](../../devkit/consumer.md) with the
+confirmed Job, Buyer, Provider and Service IDs. A read-only list or detail does
+not itself start Dev Kit or change subscription settings. For a watch request,
+use the existing scoped receipt flow and keep its device checks.
+
 ### Management actions
 
 | Intent | Command/boundary |
@@ -41,11 +56,20 @@ user-visible reminder, not part of the offline-delivery preference question.
 | Replay offline deliverables | Fresh-read; when changed, `subscribe-offline-update --job-id <jobId> --flag 0`, then reread. |
 | Discard offline deliverables | Fresh-read; when changed, use flag 1, then reread and report support state. |
 | Pause listening / stop receiving Signals on this device | Fresh-read the subscription and list devices, then use `subscribe-device-update --job-id <jobId> --device-list <all current receiver device IDs except this device>`. This overwrites the complete receiver list; preserve every other receiver and confirm before leaving no receiver. |
-| Pause copy-trading but keep receiving Signals | Persist this device's signal-only preference: `subscription-execution-config-set --service-id <serviceId> --execution-mode signal_only`. |
+| Pause copy-trading but keep receiving Signals | After fresh user confirmation, persist this device's signal-only preference: `subscription-execution-config-set --service-id <serviceId> --execution-mode signal_only --replace` for an existing complete preference. |
 | Receive/resume/listen for signals | Follow the scoped receipt flow below. |
 
-Do not write when the fresh value already matches. A preference-write failure
-does not roll back creation and does not authorize a retry.
+Do not write when the fresh value already matches. `--replace` is only for an
+existing complete preference and requires fresh explicit user confirmation;
+omit it when creating or repairing a missing preference. This local preference is
+scoped to the Buyer Agent and Service, not the Job. Explain that it can affect
+other subscriptions for the same Agent and Service before confirmation. The CLI
+resolves the first User Agent and does not accept an Agent ID for this command.
+Before writing, verify that its resolved User Agent is the selected Buyer; if
+that cannot be established, stop instead of changing another Agent's preference.
+Confirm the returned Agent, Service, and `executionMode` before reporting the
+change. A preference-write failure does not roll back creation and does not
+authorize a retry.
 
 ### Scoped receipt flow
 

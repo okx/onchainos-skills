@@ -1,6 +1,6 @@
 [package]
 name = "onchainos-cli"
-version = "4.6.14"
+version = "4.7.0-beta"
 edition = "2021"
 
 [[bin]]
