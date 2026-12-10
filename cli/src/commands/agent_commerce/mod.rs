@@ -1,6 +1,8 @@
 pub mod a2mcp;
 pub mod a2mcp_probe;
 pub mod chat;
+mod guide_check;
+mod guide_hash;
 pub mod identity;
 pub mod task;
 
@@ -741,6 +743,13 @@ pub enum AgentCommand {
         max_sell: Option<String>,
         #[arg(long = "ttl-sec")]
         ttl_sec: u64,
+    },
+
+    /// Check the current service Guide compared with the locally saved Guide; no business writes.
+    #[command(name = "guide-check")]
+    GuideCheck {
+        #[arg(long = "job-id")]
+        job_id: String,
     },
 
     /// Replace all user-confirmed values in an existing active Guide Consent.
@@ -2066,6 +2075,8 @@ pub async fn run(cmd: AgentCommand, ctx: &Context) -> Result<()> {
             crate::output::success(result);
             Ok(())
         }
+
+        AgentCommand::GuideCheck { job_id } => guide_check::handle(&job_id).await,
 
         AgentCommand::AutotradeGuidePrepare {
             job_id,

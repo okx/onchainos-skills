@@ -781,10 +781,14 @@ struct PaymentPayParams {
     payment_id: String,
     /// User-confirmed 0-based index into accepts[] (optional).
     selected_index: Option<usize>,
-    /// Additional business params as "key=value" strings (optional).
+    /// Cumulative Permit2 cap returned in the preceding period confirmation `.next`.
+    expected_cap: Option<String>,
+    /// Additional business params as "key=value" strings (optional). For a
+    /// period payment, the first confirmation stores them for its continuation.
     #[serde(default)]
     param: Vec<String>,
-    /// Approve the fund-moving payment (bypass the confirming gate). Default false.
+    /// Approve the fund-moving payment. For `period`, the first call still
+    /// returns the complete subscription confirmation. Default false.
     #[serde(default)]
     yes: bool,
 }
@@ -1046,13 +1050,21 @@ impl McpServer {
 
     #[tool(
         name = "payment_pay",
-        description = "Complete a previously-quoted payment by paymentId: sign via TEE, replay to the merchant, and return the receipt. Fund-moving; returns a confirming prompt unless yes=true."
+        description = "Complete a previously-quoted payment by paymentId: sign via TEE, replay to the merchant, and return the receipt. Fund-moving; returns a confirming prompt unless yes=true. A new period subscription returns and stores its complete recurring terms and business params on the first call, even when yes=true; only the matching continuation may sign. A period change offer containing extra.changeFrom is rejected and must use payment subscription preview followed by payment subscription change."
     )]
     async fn payment_pay(
         &self,
         Parameters(p): Parameters<PaymentPayParams>,
     ) -> Result<String, String> {
-        match payment::fetch_pay(&p.payment_id, p.selected_index, &p.param, p.yes).await {
+        match payment::fetch_pay(
+            &p.payment_id,
+            p.selected_index,
+            &p.param,
+            p.yes,
+            p.expected_cap.as_deref(),
+        )
+        .await
+        {
             Ok(data) => ok(data),
             Err(e) => err(e),
         }

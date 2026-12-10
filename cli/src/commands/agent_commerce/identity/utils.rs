@@ -6,8 +6,8 @@
 use anyhow::{anyhow, bail, Context as _, Result};
 use chrono::TimeZone;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 
+use crate::commands::agent_commerce::guide_hash::sha256_hex;
 use crate::commands::Context;
 use crate::wallet_api::{UnsignedInfoResponse, WalletApiClient};
 
@@ -1688,7 +1688,7 @@ fn add_service_cells_to_node(node: &mut Value) {
                         "serviceGuideHash".to_string(),
                         Value::String(format!(
                             "sha256:{}",
-                            hex::encode(Sha256::digest(guide.as_bytes()))
+                            sha256_hex(guide.as_bytes())
                         )),
                     );
                 }

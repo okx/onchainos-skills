@@ -85,11 +85,15 @@ impl Credentials {
 /// silently substitute a default config — doing so would resubscribe to the
 /// wrong channels and mask on-disk corruption (spec §3 / §8.5 #11).
 fn load_daemon_config(dir: &Path) -> Result<WatchConfig> {
+    super::stop::validate_session_files(dir)?;
     let path = dir.join("config.json");
     let raw = fs::read_to_string(&path)
         .with_context(|| format!("failed to read watch config: {}", path.display()))?;
     match serde_json::from_str::<WatchConfig>(&raw) {
-        Ok(config) => Ok(config),
+        Ok(config) => {
+            super::stop::validate_config(&config)?;
+            Ok(config)
+        }
         Err(e) => {
             let _ = write_status(dir, "config_corrupt", Some("config_corrupt"));
             Err(anyhow::anyhow!(
@@ -103,13 +107,13 @@ fn load_daemon_config(dir: &Path) -> Result<WatchConfig> {
 
 /// Entry point for the daemon process. Runs until stopped.
 ///
-/// `_id` is retained for call-site symmetry with the session identifier; the
-/// on-disk layout is fully addressed by `dir` (== `watch_dir(id)`).
-pub async fn run_daemon(_id: &str, dir: &Path) -> Result<()> {
+/// Validate the session and configuration before writing process state.
+/// The caller supplies `dir` from `watch_dir(id)`.
+pub async fn run_daemon(id: &str, dir: &Path) -> Result<()> {
+    super::stop::validate_id(id)?;
+    let config = load_daemon_config(dir)?;
     write_pid(dir, std::process::id())?;
     write_status(dir, "running", None)?;
-
-    let config = load_daemon_config(dir)?;
 
     // Heartbeat writer: every 10s overwrite status so poll can detect crashes.
     // Also checks idle timeout — signals main loop to exit gracefully.
@@ -499,6 +503,11 @@ mod tests {
     #[test]
     fn websocket_push_truncates_token_metadata_before_persisting() {
         let dir = test_dir("truncate_token_metadata");
+        fs::write(
+            dir.join("config.json"),
+            serde_json::json!({"channels":["dex-token-trades"],"created_at":0}).to_string(),
+        )
+        .unwrap();
         let push = WsPush {
             arg: WsPushArg {
                 channel: "dex-token-trades".to_string(),
@@ -524,6 +533,7 @@ mod tests {
     #[test]
     fn websocket_push_accepts_memepump_new_token_shape() {
         let dir = test_dir("memepump_new_token_shape");
+        fs::write(dir.join("config.json"), serde_json::json!({"channels":["dex-market-memepump-new-token-openapi"],"created_at":0}).to_string()).unwrap();
         let text = serde_json::json!({
             "arg": {
                 "channel": "dex-market-memepump-new-token-openapi",

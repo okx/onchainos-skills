@@ -4,7 +4,7 @@ description: "Use NewsLiquid / 6551 APIs with wallet-backed credentials. Use for
 license: MIT
 metadata:
   author: okx
-  version: "4.6.14"
+  version: "4.6.15"
   homepage: "https://web3.okx.com"
 ---
 

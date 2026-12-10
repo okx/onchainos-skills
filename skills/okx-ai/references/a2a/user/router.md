@@ -28,6 +28,7 @@ explicit multi-intent read-only exception is defined below.
 | Continue a selected Service after `task-create-prepare` | [`create-prepare.md`](create-prepare.md) |
 | Create a one-time task or answer its Guide | [`create.md`](create.md); Guide-only step → [`create-guide.md`](create-guide.md) |
 | Create a subscription | [`subscription-create.md`](subscription-create.md) |
+| Ask why consumption failed for a subscribed service's input or Signal (including copy trades), or whether its Guide changed | [`subscription-trade-records.md`](subscription-trade-records.md#guide-check), Guide check |
 | Direct reply to the Runtime Watch creation-start note using `Check subscription task status` or its localized rendering; or query local follow-trade results for a subscription Signal by `jobId` or `deliveryId` | [`subscription-trade-records.md`](subscription-trade-records.md) |
 | View or configure subscription receipt devices, delivery destinations, or whether this device receives messages | [`receipt.md`](receipt.md) |
 | View a known subscription's name, provider, fee, trial, billing period, auto-renewal state, or other metadata | [`subscription.md`](subscription.md), Subscription detail query |

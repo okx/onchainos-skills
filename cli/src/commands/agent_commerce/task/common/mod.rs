@@ -718,33 +718,38 @@ pub(crate) async fn find_service(
         return Ok(None);
     }
     let data = spawn_service_list_filtered(agent_id, Some(service_id)).await?;
-    // service-list returns two ID fields per entry: numeric `id` (e.g. 2301)
-    // and UUID `serviceId` (e.g. "06d89519-..."). The task system passes UUIDs
-    // while identity update/delete uses numeric ids. Match against BOTH fields
-    // so either format resolves correctly.
+    Ok(find_service_in_data(&data, service_id))
+}
+
+/// Resolve the target in the existing service-list contract. `id` is a numeric
+/// SID; `serviceId` is the service UUID. Preserve first matching target semantics,
+/// never select an arbitrary catalog row. Accept both native grouped arrays and
+/// the object/list/services shapes supported by service-list's output enhancer.
+pub(crate) fn find_service_in_data(
+    data: &serde_json::Value,
+    service_id: &str,
+) -> Option<serde_json::Value> {
+    if service_id.is_empty() {
+        return None;
+    }
     let to_str = |v: &serde_json::Value| -> Option<String> {
         v.as_str()
             .map(String::from)
             .or_else(|| v.as_i64().map(|n| n.to_string()))
             .or_else(|| v.as_u64().map(|n| n.to_string()))
     };
-    let matched = find_service_in_data(&data, service_id, &to_str);
-    Ok(matched)
-}
-
-/// Pure helper: scan every `data[*].list[*]` group for the first entry whose
-/// `serviceId` or numeric `id` equals `service_id`, returning the cloned entry.
-/// Split out of `find_service` so the multi-group scan is unit-testable
-/// without a live service-list fetch.
-fn find_service_in_data(
-    data: &serde_json::Value,
-    service_id: &str,
-    to_str: &dyn Fn(&serde_json::Value) -> Option<String>,
-) -> Option<serde_json::Value> {
-    data.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|group| group.get("list").and_then(|l| l.as_array()))
+    let groups = match data {
+        serde_json::Value::Array(groups) => groups.as_slice(),
+        serde_json::Value::Object(_) => std::slice::from_ref(data),
+        _ => return None,
+    };
+    groups
+        .iter()
+        .filter_map(|group| {
+            ["list", "services"]
+                .iter()
+                .find_map(|key| group.get(*key).and_then(serde_json::Value::as_array))
+        })
         .flatten()
         .find(|s| {
             s.get("id").and_then(to_str).as_deref() == Some(service_id)
@@ -1572,13 +1577,6 @@ mod find_service_tests {
     use super::find_service_in_data;
     use serde_json::json;
 
-    fn to_str(v: &serde_json::Value) -> Option<String> {
-        v.as_str()
-            .map(String::from)
-            .or_else(|| v.as_i64().map(|n| n.to_string()))
-            .or_else(|| v.as_u64().map(|n| n.to_string()))
-    }
-
     // the target serviceId lives in the SECOND group's list
     // (`data[1].list[*]`). The old first-group-only scan missed it; the
     // all-groups scan must resolve it.
@@ -1591,8 +1589,8 @@ mod find_service_tests {
                 { "serviceId": "svc-target", "endpoint": "https://target" }
             ] }
         ]);
-        let matched = find_service_in_data(&data, "svc-target", &to_str)
-            .expect("serviceId in data[1] must resolve");
+        let matched =
+            find_service_in_data(&data, "svc-target").expect("serviceId in data[1] must resolve");
         assert_eq!(matched["endpoint"], "https://target");
     }
 
@@ -1603,8 +1601,8 @@ mod find_service_tests {
             { "list": [ { "id": 100, "endpoint": "https://a" } ] },
             { "list": [ { "id": 2301, "endpoint": "https://target" } ] }
         ]);
-        let matched = find_service_in_data(&data, "2301", &to_str)
-            .expect("numeric id in data[1] must resolve");
+        let matched =
+            find_service_in_data(&data, "2301").expect("numeric id in data[1] must resolve");
         assert_eq!(matched["endpoint"], "https://target");
     }
 
@@ -1615,7 +1613,40 @@ mod find_service_tests {
             { "list": [ { "serviceId": "svc-a" } ] },
             { "list": [ { "serviceId": "svc-b" } ] }
         ]);
-        assert!(find_service_in_data(&data, "svc-missing", &to_str).is_none());
+        assert!(find_service_in_data(&data, "svc-missing").is_none());
+    }
+
+    #[test]
+    fn resolves_native_uuid_in_supported_catalog_shapes() {
+        let rows = json!([
+            {"id":100, "serviceId":"other", "serviceGuide":"unrelated"},
+            {"id":2301, "serviceId":"target", "serviceGuide":"selected"}
+        ]);
+        for data in [
+            json!([{"list":rows}]),
+            json!({"list":rows}),
+            json!({"services":rows}),
+        ] {
+            let target = find_service_in_data(&data, "target").unwrap();
+            assert_eq!(target["id"], 2301);
+            assert_eq!(target["serviceGuide"], "selected");
+            assert!(find_service_in_data(&data, "missing").is_none());
+        }
+    }
+
+    #[test]
+    fn unrelated_wrapper_and_duplicate_target_keep_existing_lookup_semantics() {
+        let data = json!([
+            {"unrelated":[]},
+            {"list":[{"id":2301, "serviceId":"target", "serviceGuide":"selected"}]},
+            {"list":[{"id":2301, "serviceId":"target", "serviceGuide":"selected"}]}
+        ]);
+        assert_eq!(
+            find_service_in_data(&data, "target").unwrap()["serviceGuide"],
+            "selected"
+        );
+        assert!(find_service_in_data(&data, "").is_none());
     }
 }
+
 pub mod payment_token;

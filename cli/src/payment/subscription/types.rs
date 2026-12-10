@@ -63,6 +63,35 @@ pub struct PermitSingleWire {
     pub sig_deadline: String,
 }
 
+/// Unsigned, buyer-facing preview prepared for an x402 `period` confirmation.
+/// Atomic amounts are decimal strings. The continuation carries `permit_cap`
+/// as `--expected-cap` so signing can reject a changed cumulative allowance.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionConfirmation {
+    pub network: String,
+    pub token: String,
+    pub merchant: String,
+    pub facilitator: String,
+    pub amount_per_period: String,
+    pub period_sec: u64,
+    pub period_mode: u8,
+    pub max_periods: u32,
+    pub start_at: u64,
+    pub initial_charge_periods: u32,
+    pub initial_charge_amount: String,
+    pub plan_id: String,
+    pub plan_tier: u8,
+    /// Commitment added by this subscription only.
+    pub new_commitment: String,
+    /// Commitment already reserved by active subscriptions.
+    pub reserved_amount: String,
+    /// Cumulative Permit2 amount that will be signed.
+    pub permit_cap: String,
+    pub subscription_contract: String,
+    pub permit2_contract: String,
+}
+
 /// `PAYMENT-SIGNATURE` payload body for subscribe / change: the double-signed
 /// `{terms, termsSignature, permit, permitSignature}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]

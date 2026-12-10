@@ -1343,6 +1343,30 @@ fn add_service_list_cells_preserves_service_guide_in_array_wrapper_shape() {
 }
 
 #[test]
+fn guide_check_native_catalog_hash_and_lookup_contract() {
+    use crate::commands::agent_commerce::task::common::find_service_in_data;
+    use sha2::{Digest, Sha256};
+
+    let service_id = "123e4567-e89b-12d3-a456-426614174000";
+    for guide in ["Amount: 10 USDT\r\nTail  \n", "Amount: 10000000 raw\n"] {
+        for sid in [2301, 2302] {
+            let mut data = json!([{"agentInfo":{"agentId":"42"},"list":[
+                {"id":100,"serviceId":"other","serviceName":"Other","serviceGuide":"unrelated"},
+                {"id":sid,"serviceId":service_id,"serviceName":"Signals","serviceGuide":guide}
+            ]}]);
+            add_service_list_cells(&mut data);
+            let service = find_service_in_data(&data, service_id).expect("exact target UUID");
+            assert_eq!(service["id"], sid);
+            assert_eq!(service["serviceGuide"], guide);
+            assert_eq!(
+                service["serviceGuideHash"],
+                format!("sha256:{}", hex::encode(Sha256::digest(guide.as_bytes())))
+            );
+        }
+    }
+}
+
+#[test]
 fn add_service_list_cells_preserves_service_guide_in_bare_object_shape() {
     // Backend doc examples show a bare object with no array envelope; both
     // shapes must pass the guide through, and an absent guide stays absent
@@ -3222,4 +3246,53 @@ fn is_zero_value_rejects_nonzero() {
     assert!(!is_zero_value("0.01"));
     assert!(!is_zero_value("1"));
     assert!(!is_zero_value("10"));
+}
+
+#[test]
+fn subscription_guide_writer_parser_and_catalog_share_exact_body_hash() {
+    use crate::commands::agent_commerce::task::common::autotrade::guide;
+    let _lock = crate::home::TEST_ENV_MUTEX
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    let previous = std::env::var_os("ONCHAINOS_HOME");
+    std::env::set_var("ONCHAINOS_HOME", home.path());
+    for body in [
+        "First\r\nSecond\r\n",
+        "First\nSecond\n",
+        "  Leading\nTrailing  ",
+        "Café — Ω🚀\n",
+        "\n\n# Guide\nLast\n\n",
+    ] {
+        let draft = guide::parse_draft(Some(body), None).unwrap().unwrap();
+        let file =
+            draft
+                .clone()
+                .into_file("job-shared", "123e4567-e89b-12d3-a456-426614174000", None);
+        guide::write_guide(&file, &draft.source).unwrap();
+        let raw = std::fs::read_to_string(guide::guide_path("job-shared").unwrap()).unwrap();
+        let (parsed, source): (guide::GuideFile, &str) =
+            guide::parse_markdown_document("guide", &raw).unwrap();
+        assert_eq!(source, body);
+        let mut data = json!([{ "agentInfo":{"agentId":"42"}, "list":[{
+            "id":2301, "serviceId":file.service_id, "serviceName":"Signals", "serviceGuide":body
+        }]}]);
+        add_service_list_cells(&mut data);
+        let row = crate::commands::agent_commerce::task::common::find_service_in_data(
+            &data,
+            &file.service_id,
+        )
+        .unwrap();
+        let hash = sha256_hex(source.as_bytes());
+        assert_eq!(parsed.source_hash, hash);
+        assert_eq!(row["serviceGuideHash"], format!("sha256:{hash}"));
+        assert_ne!(sha256_hex(raw.as_bytes()), hash);
+        assert_ne!(sha256_hex(format!("{body}x").as_bytes()), hash);
+    }
+    match previous {
+        Some(value) => std::env::set_var("ONCHAINOS_HOME", value),
+        None => std::env::remove_var("ONCHAINOS_HOME"),
+    }
+    assert!(!home.path().join("guide-references").exists());
+    assert!(!home.path().join("autotrade/consent").exists());
 }

@@ -70,6 +70,104 @@ struct QuoteData {
     mcp_result: Option<Value>,
 }
 
+fn is_period_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("period")
+}
+
+fn remove_period_accept_amounts(challenge: &mut Value) {
+    let Some(accepts) = challenge.get_mut("accepts").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for entry in accepts {
+        let is_period = entry
+            .get("scheme")
+            .and_then(Value::as_str)
+            .is_some_and(is_period_scheme);
+        if !is_period {
+            continue;
+        }
+        if let Some(object) = entry.as_object_mut() {
+            object.remove("amount");
+        }
+    }
+}
+
+/// Remove fields derived from `accepts.amount` for recurring payments. The
+/// raw period offer remains in `PaymentState.raw_accepts` for the subscription
+/// parser, while the quote JSON exposes only fields whose payment meaning is
+/// known. Non-period entries are left byte-for-byte unchanged.
+fn quote_data_value(
+    data: QuoteData,
+    decoded_amount_is_period: bool,
+    merchant_body_is_challenge: bool,
+) -> Result<Value> {
+    let mut value = serde_json::to_value(data)?;
+    let has_period_accept = value
+        .get("accepts")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry
+                    .get("scheme")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_period_scheme)
+            })
+        });
+    for collection in ["accepts", "candidates", "alternatives"] {
+        let Some(entries) = value.get_mut(collection).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for entry in entries {
+            let is_period = entry
+                .get("scheme")
+                .and_then(Value::as_str)
+                .is_some_and(is_period_scheme);
+            if !is_period {
+                continue;
+            }
+            let Some(object) = entry.as_object_mut() else {
+                continue;
+            };
+            for field in [
+                "amount",
+                "amountHuman",
+                "hasBalance",
+                "balanceStatus",
+                "availableAmount",
+                "requiredAmount",
+                "shortfall",
+                "depositAddress",
+            ] {
+                object.remove(field);
+            }
+        }
+    }
+    if decoded_amount_is_period {
+        if let Some(decoded) = value
+            .get_mut("decodedChallenge")
+            .and_then(Value::as_object_mut)
+        {
+            decoded.remove("amount");
+            decoded.remove("amountHuman");
+        }
+    }
+    if has_period_accept && merchant_body_is_challenge {
+        let Some(body) = value.get_mut("merchantBody") else {
+            return Ok(value);
+        };
+        if let Some(raw) = body.as_str() {
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(raw) {
+                let original = parsed.clone();
+                remove_period_accept_amounts(&mut parsed);
+                if parsed != original {
+                    *body = Value::String(parsed.to_string());
+                }
+            }
+        }
+    }
+    Ok(value)
+}
+
 /// CLI handler: run the quote and print the always-on envelope. Classified
 /// probe/parse failures propagate as `Err` so `main.rs` renders `output::error`
 /// (exit 1); `walletError` / all-zero-balance are `Ok` data (exit 0).
@@ -121,7 +219,7 @@ pub async fn fetch_quote(
                 mcp_tools: vec![],
                 mcp_result: None,
             };
-            return serde_json::to_value(data).map_err(Into::into);
+            return quote_data_value(data, false, false);
         }
         // (3) bare probe signaled MCP transport → hand off to the MCP branch.
         ProbeOutcome::MaybeMcp => {
@@ -192,7 +290,7 @@ async fn fetch_quote_mcp(
             mcp_tools: tools,
             mcp_result: None,
         };
-        return serde_json::to_value(data).map_err(Into::into);
+        return quote_data_value(data, false, false);
     };
 
     // Validate the requested tool against the discovered catalog.
@@ -236,7 +334,7 @@ async fn fetch_quote_mcp(
                 mcp_tools: vec![],
                 mcp_result: Some(result),
             };
-            serde_json::to_value(data).map_err(Into::into)
+            quote_data_value(data, false, false)
         }
     }
 }
@@ -257,6 +355,12 @@ async fn build_quote_from_challenge(
     // decoder) and pull the accepts[] array.
     let decoded = super::dispatcher::decode_payment_blob(challenge_header)
         .map_err(|e| anyhow!("{TOKEN_UNSUPPORTED}: could not decode 402 challenge: {e}"))?;
+    let parsed_merchant_body = serde_json::from_str::<Value>(&merchant_body).ok();
+    let merchant_body_is_challenge = parsed_merchant_body
+        .as_ref()
+        .and_then(|body| body.get("accepts"))
+        .zip(decoded.get("accepts"))
+        .is_some_and(|(body_accepts, challenge_accepts)| body_accepts == challenge_accepts);
     let accepts_val = decoded
         .get("accepts")
         .and_then(|v| v.as_array())
@@ -270,6 +374,10 @@ async fn build_quote_from_challenge(
 
     let accepts = build_accepts(&accepts_val)?;
     let mut resolver = DecimalResolver::new();
+    let decoded_amount_is_period = payment_flow::select_accept_with_preference(&accepts_val, None)?
+        .1
+        .as_deref()
+        .is_some_and(is_period_scheme);
     let decoded_challenge = build_decoded_challenge(&accepts_val, &mut resolver).await?;
     if !decoded_challenge.supported {
         let reason = decoded_challenge
@@ -331,6 +439,7 @@ async fn build_quote_from_challenge(
         method: paid_method,
         param_plan: param_plan.clone(),
         mcp_tool: mcp_tool.map(|s| s.to_string()),
+        period_confirmation: None,
     };
     st.write()?;
 
@@ -355,7 +464,7 @@ async fn build_quote_from_challenge(
         mcp_tools: vec![],
         mcp_result: None,
     };
-    serde_json::to_value(data).map_err(Into::into)
+    quote_data_value(data, decoded_amount_is_period, merchant_body_is_challenge)
 }
 
 // ── Param parsing ──────────────────────────────────────────────────────
@@ -486,14 +595,19 @@ fn build_accepts(accepts_val: &[Value]) -> Result<Vec<AcceptEntry>> {
         .iter()
         .enumerate()
         .map(|(i, e)| {
+            let scheme = e
+                .get("scheme")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             Ok(AcceptEntry {
                 index: i,
-                scheme: e
-                    .get("scheme")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                amount: extract_amount(e).unwrap_or_default(),
+                amount: if is_period_scheme(&scheme) {
+                    String::new()
+                } else {
+                    extract_amount(e).unwrap_or_default()
+                },
+                scheme,
                 asset: e
                     .get("asset")
                     .and_then(|v| v.as_str())
@@ -643,15 +757,53 @@ impl DecimalResolver {
     }
 }
 
+/// Resolve display metadata for a single accepts entry. Dedicated payment
+/// flows use this to render the same token units as `payment quote` without
+/// duplicating metadata lookup or fallback rules.
+pub(crate) async fn resolve_token_display(entry: &Value) -> (Option<u32>, String) {
+    let mut resolver = DecimalResolver::new();
+    let declared = declared_decimals(entry);
+    let metadata_decimals = if declared.is_none() {
+        resolver
+            .ensure_meta(entry)
+            .await
+            .and_then(|meta| meta.decimals)
+    } else {
+        None
+    };
+    let symbol = resolver
+        .resolve_symbol(entry)
+        .await
+        .or_else(|| {
+            entry
+                .get("extra")
+                .and_then(|extra| extra.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            entry
+                .get("asset")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "token".to_string());
+    (declared.or(metadata_decimals), symbol)
+}
+
 /// Build the `decodedChallenge` from the best entry. Supported iff at least one
 /// entry uses a known EVM scheme.
 async fn build_decoded_challenge(
     accepts_val: &[Value],
     resolver: &mut DecimalResolver,
 ) -> Result<DecodedChallenge> {
-    let (entry, _scheme) = payment_flow::select_accept_with_preference(accepts_val, None)
+    let (entry, scheme) = payment_flow::select_accept_with_preference(accepts_val, None)
         .map_err(|e| anyhow!("{TOKEN_UNSUPPORTED}: {e}"))?;
-    let amount = extract_amount(&entry).unwrap_or_default();
+    let amount = if scheme.as_deref().is_some_and(is_period_scheme) {
+        String::new()
+    } else {
+        extract_amount(&entry).unwrap_or_default()
+    };
     let decimals = resolver.resolve(&entry).await;
     let recipient = entry
         .get("payTo")
@@ -677,7 +829,11 @@ async fn build_decoded_challenge(
 
     Ok(DecodedChallenge {
         amount: amount.clone(),
-        amount_human: human_amount(&amount, decimals),
+        amount_human: if amount.is_empty() {
+            String::new()
+        } else {
+            human_amount(&amount, decimals)
+        },
         decimals,
         recipient,
         expires,
@@ -717,6 +873,7 @@ async fn build_candidates(
             })
             .unwrap_or_else(|| a.asset.clone());
         let decimals = resolver.resolve(entry).await;
+        let period = is_period_scheme(&a.scheme);
         out.push(Candidate {
             scheme: a.scheme.clone(),
             accepts_index: a.index,
@@ -725,12 +882,20 @@ async fn build_candidates(
             is_mainnet,
             token_symbol,
             amount: a.amount.clone(),
-            amount_human: human_amount(&a.amount, decimals),
+            amount_human: if period {
+                String::new()
+            } else {
+                human_amount(&a.amount, decimals)
+            },
             decimals,
             has_balance: false,
             balance_status: "unavailable".to_string(),
             available_amount: String::new(),
-            required_amount: human_amount(&a.amount, decimals),
+            required_amount: if period {
+                String::new()
+            } else {
+                human_amount(&a.amount, decimals)
+            },
             shortfall: String::new(),
             deposit_address: String::new(),
             recommended: None,
@@ -800,6 +965,9 @@ async fn preflight_balances(
         {
             Ok(bal) => {
                 for c in candidates.iter_mut().filter(|c| c.chain_id == chain_id) {
+                    if is_period_scheme(&c.scheme) {
+                        continue;
+                    }
                     // Match wallet balance by the candidate's token contract
                     // address (`asset`) as the preferred key; the token symbol
                     // is only a fallback (see `json_has_positive_balance`).
@@ -1054,6 +1222,12 @@ fn build_summary(
         // `upto` authorizes a spend cap, not a fixed charge — say "up to" so
         // the buyer never reads the amount as a guaranteed deduction (the
         // WWW-Authenticate path already distinguishes this with "per request").
+        if pick.scheme.eq_ignore_ascii_case("period") {
+            return format!(
+                "Subscription quote received ({}, {}); complete recurring terms and cumulative authorization require confirmation before signing",
+                pick.scheme, pick.chain_name
+            );
+        }
         let verb = if pick.scheme.eq_ignore_ascii_case("upto") {
             "Will pay up to"
         } else {
@@ -1293,6 +1467,193 @@ mod tests {
             build_summary(&[cand("exact")], &[], &free_challenge()),
             "Will pay 0.05 USDC (exact, X Layer)"
         );
+        // A period offer's accepts.amount is protocol context only. Keep it out
+        // of the user-facing summary because it is not a signed subscription
+        // amount and would be ambiguous next to the actual recurring terms.
+        assert_eq!(
+            build_summary(&[cand("period")], &[], &free_challenge()),
+            "Subscription quote received (period, X Layer); complete recurring terms and cumulative authorization require confirmation before signing"
+        );
+    }
+
+    #[test]
+    fn period_quote_output_omits_accepts_amount_without_changing_exact() {
+        let candidate = |scheme: &str, index: usize| Candidate {
+            scheme: scheme.to_string(),
+            accepts_index: index,
+            chain_id: "196".into(),
+            chain_name: "X Layer".into(),
+            is_mainnet: true,
+            token_symbol: "USDC".into(),
+            amount: "10000".into(),
+            amount_human: "0.01".into(),
+            decimals: 6,
+            has_balance: true,
+            balance_status: "sufficient".into(),
+            available_amount: "1".into(),
+            required_amount: "0.01".into(),
+            shortfall: "0".into(),
+            deposit_address: "0xwallet".into(),
+            recommended: Some(true),
+        };
+        let accepts = vec![
+            AcceptEntry {
+                index: 0,
+                scheme: "period".into(),
+                amount: "10000".into(),
+                asset: "0xtoken".into(),
+                network: "eip155:196".into(),
+            },
+            AcceptEntry {
+                index: 1,
+                scheme: "exact".into(),
+                amount: "20000".into(),
+                asset: "0xtoken".into(),
+                network: "eip155:196".into(),
+            },
+        ];
+        let data = QuoteData {
+            payment_id: "pay_test".into(),
+            needs_confirm: true,
+            summary: "quote".into(),
+            next_step: "next".into(),
+            accepts,
+            known_params: Map::new(),
+            merchant_body: serde_json::json!({
+                "accepts": [
+                    {"scheme": "period", "amount": "10000"},
+                    {"scheme": "exact", "amount": "20000"}
+                ],
+                "businessData": {
+                    "scheme": "period",
+                    "amount": "keep-business-amount",
+                    "nested": {
+                        "accepts": [
+                            {"scheme": "period", "amount": "keep-nested-amount"}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+            missing_params: vec![],
+            param_plan: vec![],
+            candidates: vec![candidate("period", 0), candidate("exact", 1)],
+            alternatives: vec![],
+            decoded_challenge: DecodedChallenge {
+                amount: "10000".into(),
+                amount_human: "0.01".into(),
+                decimals: 6,
+                recipient: "0xmerchant".into(),
+                expires: 0,
+                supported: true,
+                unsupported_reason: None,
+            },
+            wallet_error: None,
+            mcp_tools: vec![],
+            mcp_result: None,
+        };
+
+        let output = quote_data_value(data, true, true).unwrap();
+        for field in [
+            "amount",
+            "amountHuman",
+            "hasBalance",
+            "balanceStatus",
+            "availableAmount",
+            "requiredAmount",
+            "shortfall",
+            "depositAddress",
+        ] {
+            assert!(output["candidates"][0].get(field).is_none(), "{field}");
+        }
+        assert!(output["accepts"][0].get("amount").is_none());
+        assert!(output["decodedChallenge"].get("amount").is_none());
+        assert!(output["decodedChallenge"].get("amountHuman").is_none());
+
+        assert_eq!(output["accepts"][1]["amount"], "20000");
+        assert_eq!(output["candidates"][1]["amount"], "10000");
+        assert_eq!(output["candidates"][1]["amountHuman"], "0.01");
+        assert_eq!(output["candidates"][1]["requiredAmount"], "0.01");
+        assert_eq!(output["candidates"][1]["shortfall"], "0");
+        let merchant_body: Value =
+            serde_json::from_str(output["merchantBody"].as_str().unwrap()).unwrap();
+        assert!(merchant_body["accepts"][0].get("amount").is_none());
+        assert_eq!(merchant_body["accepts"][1]["amount"], "20000");
+        assert_eq!(
+            merchant_body["businessData"]["amount"],
+            "keep-business-amount"
+        );
+        assert_eq!(
+            merchant_body["businessData"]["nested"]["accepts"][0]["amount"],
+            "keep-nested-amount"
+        );
+    }
+
+    #[test]
+    fn non_challenge_quote_preserves_period_shaped_business_body() {
+        for accepts in [
+            vec![],
+            vec![AcceptEntry {
+                index: 0,
+                scheme: "period".into(),
+                amount: "10000".into(),
+                asset: "0xtoken".into(),
+                network: "eip155:196".into(),
+            }],
+        ] {
+            let merchant_body = serde_json::json!({
+                "accepts": [
+                    {"scheme": "period", "amount": "business-amount"}
+                ]
+            })
+            .to_string();
+            let data = QuoteData {
+                payment_id: String::new(),
+                needs_confirm: false,
+                summary: "free".into(),
+                next_step: String::new(),
+                accepts,
+                known_params: Map::new(),
+                merchant_body,
+                missing_params: vec![],
+                param_plan: vec![],
+                candidates: vec![],
+                alternatives: vec![],
+                decoded_challenge: free_challenge(),
+                wallet_error: None,
+                mcp_tools: vec![],
+                mcp_result: None,
+            };
+
+            let output = quote_data_value(data, false, false).unwrap();
+            let preserved: Value =
+                serde_json::from_str(output["merchantBody"].as_str().unwrap()).unwrap();
+            assert_eq!(preserved["accepts"][0]["amount"], "business-amount");
+        }
+    }
+
+    #[test]
+    fn period_accept_entry_does_not_ingest_accepts_amount() {
+        let entries = build_accepts(&[
+            serde_json::json!({
+                "scheme": "period",
+                "amount": "10000",
+                "asset": "0xtoken",
+                "network": "eip155:196"
+            }),
+            serde_json::json!({
+                "scheme": "exact",
+                "amount": "20000",
+                "asset": "0xtoken",
+                "network": "eip155:196"
+            }),
+        ])
+        .unwrap();
+
+        assert_eq!(entries[0].scheme, "period");
+        assert!(entries[0].amount.is_empty());
+        assert_eq!(entries[1].scheme, "exact");
+        assert_eq!(entries[1].amount, "20000");
     }
 
     #[test]

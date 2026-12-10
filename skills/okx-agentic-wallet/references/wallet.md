@@ -21,27 +21,23 @@ Wallet lifecycle: authentication, balance, addresses, token transfers, transacti
 
 Run `wallet balance`, `wallet send`, `wallet contract-call`, `wallet history`, and `wallet sign-message` directly. If a command reports that login is required, follow the login flow below.
 
-1. **Log in** — orchestrate one continuous `init` → display link → `poll` flow:
-   a. **Generate the link and open the page.** Run `wallet login --phase init`.
-      It creates the login session, opens `loginUrl` in the browser, and returns
-      `{ loginUrl, authSessionId, opened, nextSteps }`. Keep `authSessionId` for
-      the later poll.
-   b. **Show the link + reminder in the Agent conversation.** After `init`
-      returns, send this block as a visible Agent commentary message and
-      complete that message before invoking `poll` (translate to the user's
-      language; keep the structure,
-      substitute `authSessionId` and `loginUrl`):
-      > Your login link is ready — I'll open it in your browser.
-      > • Session ID (session_id): `<authSessionId>`
-      > • Login link (you can also click it manually): `<loginUrl>`
+1. **Log in** — initialize, show the login link, then poll automatically.
+   a. Run `wallet login --phase init`. It opens the page and returns
+      `loginUrl`, `authSessionId`, `opened`, and `nextSteps`. Keep the returned id;
+      keep wallet credentials and session private keys hidden.
+   b. **MUST**: send this login information as a separate reply after `init`, before polling;
+      translate the text to the user's language:
+      > Complete login here: {loginUrl}
+      > Session ID (authSessionId): {authSessionId}
       >
-      > Fetching the login result will block your other operations for up to 5 minutes.
-   c. **Auto-poll after the visible message is sent.** Run
-      `wallet login --phase poll --session-id <authSessionId>` using the id from
-      step a immediately after sending the login block. Follow
-      `nextSteps.requiredOrder`: `displayLoginUrl`, then `completeLogin`. On a
-      timeout or empty result, ask the user to finish login on the open page and
-      choose either a new poll with the same id or a new `--phase init` session.
+      > Fetching the result can block other operations for up to 5 minutes.
+      > I'll fetch it automatically after this message.
+
+   c. Then run `wallet login --phase poll --session-id <authSessionId>` automatically.
+      On timeout or an empty result, you may retry the same id or check `wallet status`.
+      Status reports local login state, not pending browser login or the poll
+      snapshot. If login is incomplete, ask the user to finish on the page and
+      choose another poll or a new `init`. Report success only when the CLI confirms it.
 2. **After login — post-login display (fixed order).** After a successful `poll`, run `wallet status`, then render these blocks in **this exact order**, **omitting any block whose data is absent** — never fabricate a value and never issue an extra CLI call to fill a gap:
    1. **Wallet info** — the Account Info template (below), from the `poll` response.
    2. **Security policy** — the Security Policy template (below), from `data.securityPolicy` in the `poll` response.
