@@ -26,6 +26,16 @@ use crate::payment::subscription::types::{SubscriptionCacheEntry, SubscriptionPa
 
 #[derive(Subcommand)]
 pub enum SubscriptionCommand {
+    /// Preview the cumulative Permit2 cap for a `period` subscribe or change.
+    Preview {
+        /// JSON accepts array (or single object) from the 402 response.
+        #[arg(long)]
+        accepts: String,
+        /// Payer address (optional; defaults to the selected account).
+        #[arg(long)]
+        from: Option<String>,
+    },
+
     /// Sign a subscribe double-signature (PermitSingle + SubscriptionTerms) for
     /// a `period` 402 and emit the PAYMENT-SIGNATURE header.
     Subscribe {
@@ -43,7 +53,7 @@ pub enum SubscriptionCommand {
         no_cache: bool,
         /// Reject a changed Permit2 cap before producing either signature.
         #[arg(long)]
-        expected_cap: Option<String>,
+        expected_cap: String,
     },
 
     /// Build an `APP-Access` AccessProof header for a resource URL: resolve the
@@ -77,6 +87,9 @@ pub enum SubscriptionCommand {
         /// Resource URL (cache key for the resulting subscription).
         #[arg(long)]
         url: Option<String>,
+        /// Reject a changed Permit2 cap before producing either signature.
+        #[arg(long)]
+        expected_cap: String,
     },
 
     /// Sign a CancelAuth to cancel a subscription (delivered to the Seller).
@@ -149,6 +162,9 @@ pub enum SubscriptionCommand {
 
 pub async fn execute(cmd: SubscriptionCommand) -> Result<()> {
     match cmd {
+        SubscriptionCommand::Preview { accepts, from } => {
+            cmd_preview(&accepts, from.as_deref()).await
+        }
         SubscriptionCommand::Subscribe {
             accepts,
             from,
@@ -161,7 +177,7 @@ pub async fn execute(cmd: SubscriptionCommand) -> Result<()> {
                 from.as_deref(),
                 url.as_deref(),
                 no_cache,
-                expected_cap.as_deref(),
+                &expected_cap,
             )
             .await
         }
@@ -179,7 +195,17 @@ pub async fn execute(cmd: SubscriptionCommand) -> Result<()> {
             sub_id,
             from,
             url,
-        } => cmd_change(&accepts, sub_id.as_deref(), from.as_deref(), url.as_deref()).await,
+            expected_cap,
+        } => {
+            cmd_change(
+                &accepts,
+                sub_id.as_deref(),
+                from.as_deref(),
+                url.as_deref(),
+                &expected_cap,
+            )
+            .await
+        }
         SubscriptionCommand::Cancel {
             sub_id,
             contract,
@@ -365,16 +391,21 @@ async fn cmd_subscribe(
     from: Option<&str>,
     url: Option<&str>,
     no_cache: bool,
-    expected_cap: Option<&str>,
+    expected_cap: &str,
 ) -> Result<()> {
     let accepts_val: Value = serde_json::from_str(accepts).context("parse --accepts JSON")?;
     let accepted = select_subscription_entry(&accepts_val)?;
     let (chain_index, chain_id, payer) =
         payment_flow::resolve_chain_and_payer(&accepted, from).await?;
-    let signed =
-        sign::sign_subscribe_with_cap(&chain_index, chain_id, &payer, &accepted, expected_cap)
-            .await
-            .map_err(payment_flow::map_pre_signing_allowance_error)?;
+    let signed = sign::sign_confirmed_subscribe(
+        &chain_index,
+        chain_id,
+        &payer,
+        &accepted,
+        expected_cap,
+    )
+    .await
+    .map_err(payment_flow::map_pre_signing_allowance_error)?;
     let (hname, hvalue) = build_subscription_payment_header(&accepted, url, &signed.payload)?;
     cache_subscription(
         "x402",
@@ -401,17 +432,19 @@ async fn cmd_change(
     sub_id: Option<&str>,
     from: Option<&str>,
     url: Option<&str>,
+    expected_cap: &str,
 ) -> Result<()> {
     let accepts_val: Value = serde_json::from_str(accepts).context("parse --accepts JSON")?;
     let accepted = select_subscription_entry(&accepts_val)?;
     let (chain_index, chain_id, payer) =
         payment_flow::resolve_chain_and_payer(&accepted, from).await?;
-    let signed = sign::sign_change(
+    let signed = sign::sign_confirmed_change(
         &chain_index,
         chain_id,
         &payer,
         sub_id.unwrap_or(""),
         &accepted,
+        expected_cap,
     )
     .await?;
     let (hname, hvalue) = build_subscription_payment_header(&accepted, url, &signed.payload)?;
@@ -432,6 +465,85 @@ async fn cmd_change(
         "chainIndex": signed.chain_index,
         "payload": payload_v,
     }));
+    Ok(())
+}
+
+fn display_amount(atomic: &str, decimals: Option<u32>, symbol: &str) -> Value {
+    let readable = decimals
+        .and_then(|decimals| {
+            crate::commands::agentic_wallet::shared::common::amount::minimal_to_readable(
+                atomic, decimals,
+            )
+            .ok()
+        })
+        .map(|amount| format!("{amount} {symbol}"))
+        .unwrap_or_else(|| {
+            format!("{atomic} {symbol} (unknown decimals — please double-check the seller-provided amount)")
+        });
+    json!({
+        "readable": readable,
+        "atomic": atomic,
+    })
+}
+
+fn subscription_preview_output(
+    terms: &crate::payment::subscription::types::SubscriptionConfirmation,
+    decimals: Option<u32>,
+    symbol: &str,
+) -> Value {
+    let period_mode = if terms.period_mode == 1 {
+        "calendar_month"
+    } else {
+        "fixed_seconds"
+    };
+    let billing_period = if terms.period_mode == 1 {
+        "calendar month".to_string()
+    } else {
+        format!("{} seconds", terms.period_sec)
+    };
+    let starts = if terms.start_at == 0 {
+        "immediately".to_string()
+    } else {
+        format!("Unix time {}", terms.start_at)
+    };
+    let remaining_periods = terms
+        .max_periods
+        .saturating_sub(terms.initial_charge_periods);
+    json!({
+        "scene": "x402_period_subscription",
+        "network": terms.network,
+        "token": terms.token,
+        "initialCharge": display_amount(&terms.initial_charge_amount, decimals, symbol),
+        "initialChargePeriods": terms.initial_charge_periods,
+        "amountPerPeriod": display_amount(&terms.amount_per_period, decimals, symbol),
+        "periodMode": period_mode,
+        "periodSeconds": terms.period_sec,
+        "billingPeriod": billing_period,
+        "maxPeriods": terms.max_periods,
+        "remainingPeriods": remaining_periods,
+        "startAt": terms.start_at,
+        "starts": starts,
+        "newCommitment": display_amount(&terms.new_commitment, decimals, symbol),
+        "reservedAmount": display_amount(&terms.reserved_amount, decimals, symbol),
+        "expectedCap": display_amount(&terms.permit_cap, decimals, symbol),
+        "expectedCapAtomic": terms.permit_cap,
+        "merchant": terms.merchant,
+        "facilitator": terms.facilitator,
+        "subscriptionContract": terms.subscription_contract,
+        "permit2Contract": terms.permit2_contract,
+        "planId": terms.plan_id,
+        "planTier": terms.plan_tier,
+    })
+}
+
+async fn cmd_preview(accepts: &str, from: Option<&str>) -> Result<()> {
+    let accepts_val: Value = serde_json::from_str(accepts).context("parse --accepts JSON")?;
+    let accepted = select_subscription_entry(&accepts_val)?;
+    let (chain_index, _chain_id, payer) =
+        payment_flow::resolve_chain_and_payer(&accepted, from).await?;
+    let terms = sign::prepare_subscription_confirmation(&chain_index, &payer, &accepted).await?;
+    let (decimals, symbol) = super::quote::resolve_token_display(&accepted).await;
+    output::success(subscription_preview_output(&terms, decimals, &symbol));
     Ok(())
 }
 
@@ -853,6 +965,8 @@ mod tests {
                 "{}",
                 "--url",
                 "https://example.com/pay",
+                "--expected-cap",
+                "180000000",
             ];
             if enabled {
                 args.push("--no-cache");
@@ -860,5 +974,115 @@ mod tests {
             assert!(matches!(Cli::parse_from(args).command,
                 SubscriptionCommand::Subscribe { no_cache, .. } if no_cache == enabled));
         }
+    }
+
+    #[test]
+    fn subscription_signing_requires_confirmed_cap() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: SubscriptionCommand,
+        }
+
+        for action in ["subscribe", "change"] {
+            let parsed = Cli::try_parse_from(["test", action, "--accepts", "{}"]);
+            assert!(parsed.is_err(), "{action} must require --expected-cap");
+        }
+    }
+
+    #[test]
+    fn subscription_signing_parses_confirmed_cap() {
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: SubscriptionCommand,
+        }
+
+        let subscribe = Cli::parse_from([
+            "test",
+            "subscribe",
+            "--accepts",
+            "{}",
+            "--expected-cap",
+            "180000000",
+        ]);
+        assert!(matches!(
+            subscribe.command,
+            SubscriptionCommand::Subscribe { expected_cap, .. }
+                if expected_cap == "180000000"
+        ));
+
+        let change = Cli::parse_from([
+            "test",
+            "change",
+            "--accepts",
+            "{}",
+            "--expected-cap",
+            "190000000",
+        ]);
+        assert!(matches!(
+            change.command,
+            SubscriptionCommand::Change { expected_cap, .. }
+                if expected_cap == "190000000"
+        ));
+    }
+
+    #[test]
+    fn subscription_preview_is_read_only_and_excludes_accepts_amount() {
+        use crate::payment::subscription::types::SubscriptionConfirmation;
+        use clap::Parser;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            command: SubscriptionCommand,
+        }
+
+        let parsed = Cli::parse_from(["test", "preview", "--accepts", "{}"]);
+        assert!(matches!(
+            parsed.command,
+            SubscriptionCommand::Preview { from: None, .. }
+        ));
+
+        let terms = SubscriptionConfirmation {
+            network: "eip155:196".into(),
+            token: "0xtoken".into(),
+            merchant: "0xmerchant".into(),
+            facilitator: "0xfacilitator".into(),
+            amount_per_period: "10000000".into(),
+            period_sec: 2_592_000,
+            period_mode: 0,
+            max_periods: 12,
+            start_at: 0,
+            initial_charge_periods: 1,
+            initial_charge_amount: "50000000".into(),
+            plan_id: "pro".into(),
+            plan_tier: 2,
+            new_commitment: "160000000".into(),
+            reserved_amount: "20000000".into(),
+            permit_cap: "180000000".into(),
+            subscription_contract: "0xsubscription".into(),
+            permit2_contract: "0xpermit2".into(),
+        };
+        let preview = subscription_preview_output(&terms, Some(6), "USDC");
+        assert_eq!(preview["expectedCapAtomic"], "180000000");
+        assert_eq!(preview["expectedCap"]["readable"], "180 USDC");
+        assert_eq!(preview["newCommitment"]["atomic"], "160000000");
+        assert_eq!(preview["periodMode"], "fixed_seconds");
+        assert_eq!(preview["periodSeconds"], 2_592_000);
+        assert_eq!(preview["billingPeriod"], "2592000 seconds");
+        assert_eq!(preview["remainingPeriods"], 11);
+        assert_eq!(preview["starts"], "immediately");
+        assert!(preview.get("amount").is_none());
+
+        let unknown = subscription_preview_output(&terms, None, "0xtoken");
+        assert!(unknown["expectedCap"]["readable"]
+            .as_str()
+            .unwrap()
+            .contains("unknown decimals"));
     }
 }

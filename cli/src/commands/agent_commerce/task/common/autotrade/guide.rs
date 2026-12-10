@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use anyhow::{bail, Context, Result};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+
+use crate::commands::agent_commerce::guide_hash::sha256_hex;
 
 use super::grants::job_id_is_safe;
 
@@ -167,7 +168,7 @@ pub fn parse_markdown<T: DeserializeOwned>(kind: &str, raw: &str) -> Result<T> {
     Ok(parse_markdown_document(kind, raw)?.0)
 }
 
-fn parse_markdown_document<'a, T: DeserializeOwned>(
+pub(crate) fn parse_markdown_document<'a, T: DeserializeOwned>(
     kind: &str,
     raw: &'a str,
 ) -> Result<(T, &'a str)> {
@@ -494,12 +495,6 @@ fn now_secs() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
-}
-
-fn sha256_hex(value: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(value);
-    hex::encode(hasher.finalize())
 }
 
 fn is_sha256_hex(value: &str) -> bool {

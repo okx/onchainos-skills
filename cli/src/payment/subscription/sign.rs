@@ -25,7 +25,8 @@ use crate::payment::subscription::eip712::{
 use crate::payment::subscription::facilitator::allowance_status;
 use crate::payment::subscription::types::{
     AllowanceStatus, CancelAuth, InsufficientPermit2Allowance, PendingChangeCancelAuth,
-    PermitDetailsWire, PermitSingleWire, SubscriptionPayload, SubscriptionTermsWire,
+    PermitDetailsWire, PermitSingleWire, SubscriptionConfirmation, SubscriptionPayload,
+    SubscriptionTermsWire,
 };
 
 const ZERO_BYTES32: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
@@ -239,6 +240,60 @@ pub(crate) fn commitment_cap(
     Ok((commitment, cap))
 }
 
+/// Build the unsigned financial preview shown at the x402 `period`
+/// confirmation boundary. This uses the same parser, contract authority, and
+/// commitment arithmetic as signing, but produces no signature.
+pub(crate) fn build_subscription_confirmation(
+    accepted: &Value,
+    allowance: &AllowanceStatus,
+) -> Result<SubscriptionConfirmation> {
+    let params = extract_terms_params(accepted)?;
+    verify_contracts_against_authority(&params, allowance)?;
+    let (new_commitment, permit_cap) = commitment_cap(
+        &params.initial_charge_amount,
+        params.max_periods,
+        params.initial_charge_periods,
+        &params.amount_per_period,
+        &allowance.reserved_amount,
+    )?;
+    Ok(SubscriptionConfirmation {
+        network: str_field(accepted, "network")?.to_string(),
+        token: params.token,
+        merchant: params.merchant,
+        facilitator: params.facilitator,
+        amount_per_period: params.amount_per_period,
+        period_sec: params.period_sec,
+        period_mode: params.period_mode,
+        max_periods: params.max_periods,
+        start_at: params.start_at,
+        initial_charge_periods: params.initial_charge_periods,
+        initial_charge_amount: params.initial_charge_amount,
+        plan_id: params.plan_id,
+        plan_tier: params.plan_tier,
+        new_commitment: new_commitment.to_string(),
+        reserved_amount: if allowance.reserved_amount.is_empty() {
+            "0".to_string()
+        } else {
+            allowance.reserved_amount.clone()
+        },
+        permit_cap: permit_cap.to_string(),
+        subscription_contract: allowance.subscription_contract.clone(),
+        permit2_contract: allowance.permit2_contract.clone(),
+    })
+}
+
+/// Fetch fresh buyer allowance state and prepare the preview that must be
+/// confirmed before the generic x402 pay path may sign a `period` offer.
+pub(crate) async fn prepare_subscription_confirmation(
+    chain_index: &str,
+    payer: &str,
+    accepted: &Value,
+) -> Result<SubscriptionConfirmation> {
+    let token = extract_terms_params(accepted)?.token;
+    let allowance = allowance_status(payer, &token, chain_index).await?;
+    build_subscription_confirmation(accepted, &allowance)
+}
+
 fn verify_expected_cap(actual: U256, expected: Option<&str>) -> Result<()> {
     if let Some(expected) = expected {
         if actual != u256(expected)? {
@@ -347,11 +402,6 @@ async fn sign_double(
         }
     }
 
-    let effective_start = if p.start_at == 0 {
-        now_secs()
-    } else {
-        p.start_at
-    };
     // Permit2 allowance must outlast the whole service window, or the contract
     // reverts `PermitExpirationTooSoon` at create (`_validatePermit` /
     // `_requiredPermitExpiration`). The required end is mode-dependent:
@@ -362,6 +412,11 @@ async fn sign_double(
     // A period-end change (changeEffectiveAt == 2) activates at the next period
     // boundary, so shift the window forward one period. A buffer absorbs
     // sign→on-chain drift and last-charge timing.
+    let effective_start = if p.start_at == 0 {
+        now_secs()
+    } else {
+        p.start_at
+    };
     let new_sub_end = if p.period_mode == PERIOD_MODE_CALENDAR_MONTH {
         let defer_months = if change_effective_at == 2 { 1 } else { 0 };
         add_calendar_months(effective_start, p.max_periods.saturating_add(defer_months))
@@ -519,6 +574,26 @@ pub(crate) async fn sign_subscribe_with_cap(
     .await
 }
 
+/// Dedicated x402 subscribe entry point. The confirmed cap is required by the
+/// type signature, while the generic quote/pay entry point may still prepare a
+/// confirmation before it has an expected cap.
+pub(crate) async fn sign_confirmed_subscribe(
+    chain_index: &str,
+    chain_id: u64,
+    payer: &str,
+    accepted: &Value,
+    expected_cap: &str,
+) -> Result<SignedSubscription> {
+    sign_subscribe_with_cap(
+        chain_index,
+        chain_id,
+        payer,
+        accepted,
+        Some(expected_cap),
+    )
+    .await
+}
+
 /// APP/1 subscribe: use authoritative allowance state already fetched from the
 /// APP/1 allowance-status endpoint.
 pub async fn sign_subscribe_with_allowance(
@@ -552,6 +627,17 @@ pub async fn sign_change(
     old_sub_id: &str,
     accepted: &Value,
 ) -> Result<SignedSubscription> {
+    sign_change_with_cap(chain_index, chain_id, payer, old_sub_id, accepted, None).await
+}
+
+pub(crate) async fn sign_change_with_cap(
+    chain_index: &str,
+    chain_id: u64,
+    payer: &str,
+    old_sub_id: &str,
+    accepted: &Value,
+    expected_cap: Option<&str>,
+) -> Result<SignedSubscription> {
     let token = extract_terms_params(accepted)?.token;
     let a = allowance_status(payer, &token, chain_index).await?;
     sign_change_with_allowance(
@@ -561,7 +647,28 @@ pub async fn sign_change(
         old_sub_id,
         accepted,
         &a,
-        None,
+        expected_cap,
+    )
+    .await
+}
+
+/// Dedicated x402 change entry point. Its type prevents a command caller from
+/// accidentally bypassing the confirmed-cap check with `None`.
+pub(crate) async fn sign_confirmed_change(
+    chain_index: &str,
+    chain_id: u64,
+    payer: &str,
+    old_sub_id: &str,
+    accepted: &Value,
+    expected_cap: &str,
+) -> Result<SignedSubscription> {
+    sign_change_with_cap(
+        chain_index,
+        chain_id,
+        payer,
+        old_sub_id,
+        accepted,
+        Some(expected_cap),
     )
     .await
 }
@@ -819,6 +926,63 @@ mod tests {
         let new_commit = u256(&p.initial_charge_amount).unwrap()
             + u256(&p.amount_per_period).unwrap() * U256::from(remaining);
         assert_eq!(new_commit, U256::from(60_000_000u64));
+    }
+
+    #[test]
+    fn confirmation_preview_exposes_the_signed_commitment_not_accepts_amount() {
+        let mut accepted = sample_accepted();
+        accepted["amount"] = json!("10000");
+        accepted["extra"]["amountPerPeriod"] = json!("10000000");
+        accepted["extra"]["maxPeriods"] = json!(12);
+        accepted["extra"]["initialCharge"] = json!({"periodCount": 1, "totalAmount": "50000000"});
+
+        let mut authority = sample_authority();
+        authority.reserved_amount = "20000000".into();
+
+        let preview = build_subscription_confirmation(&accepted, &authority).unwrap();
+        assert_eq!(preview.network, "eip155:196");
+        assert_eq!(preview.amount_per_period, "10000000");
+        assert_eq!(preview.initial_charge_amount, "50000000");
+        assert_eq!(preview.new_commitment, "160000000");
+        assert_eq!(preview.reserved_amount, "20000000");
+        assert_eq!(preview.permit_cap, "180000000");
+    }
+
+    #[tokio::test]
+    async fn subscribe_and_change_reject_a_changed_cap_before_signing() {
+        let accepted = sample_accepted();
+        let authority = sample_authority();
+        let payer = "0x000000000000000000000000000000000000babe";
+
+        let subscribe_err = sign_subscribe_with_allowance(
+            "196",
+            196,
+            payer,
+            &accepted,
+            &authority,
+            Some("1"),
+        )
+        .await
+        .unwrap_err();
+        assert!(subscribe_err.to_string().contains("payment_terms_changed"));
+
+        let mut change_offer = accepted;
+        change_offer["extra"]["changeFrom"] = json!({
+            "fromSubId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+            "effectiveAt": "immediate"
+        });
+        let change_err = sign_change_with_allowance(
+            "196",
+            196,
+            payer,
+            "",
+            &change_offer,
+            &authority,
+            Some("1"),
+        )
+        .await
+        .unwrap_err();
+        assert!(change_err.to_string().contains("payment_terms_changed"));
     }
 
     #[test]

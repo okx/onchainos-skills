@@ -427,24 +427,15 @@ fn ws_poll(
     since: Option<u64>,
     trade_type: Option<String>,
 ) -> Result<()> {
-    let dir = store::watch_dir(id)?;
-    if !dir.exists() {
-        bail!("session '{}' not found", id);
+    crate::watch::stop::validate_id(id)?;
+    if let Some(c) = &channel {
+        crate::watch::stop::validate_channel(c)?;
     }
-
+    let config = store::read_config(id)?;
+    let poll_channel = channel.unwrap_or_else(|| config.channels[0].clone());
+    let dir = store::watch_dir(id)?;
+    store::validate_data_channel(&dir, &poll_channel)?;
     let daemon_state = store::read_daemon_state(id)?;
-
-    let poll_channel = match channel {
-        Some(c) => c,
-        None => {
-            let config = store::read_config(id)?;
-            config
-                .channels
-                .into_iter()
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("session has no channels configured"))?
-        }
-    };
 
     let is_tracker = is_tracker_channel(&poll_channel);
     let has_filters = is_tracker
@@ -456,7 +447,11 @@ fn ws_poll(
             || since.is_some()
             || trade_type.is_some());
 
-    let fetch_limit = if has_filters { limit * 4 } else { limit };
+    let fetch_limit = if has_filters {
+        limit.saturating_mul(4)
+    } else {
+        limit
+    };
     let result = store::read_events_from_cursor(&dir, &poll_channel, fetch_limit)?;
 
     let status_str = match &daemon_state {

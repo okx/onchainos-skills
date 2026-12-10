@@ -59,8 +59,12 @@ pub fn ensure_task_state_writable() -> Result<PathBuf> {
         file.flush()
             .with_context(|| format!("task state directory is not writable: {}", dir.display()))?;
         drop(file);
-        fs::remove_file(&probe)
-            .with_context(|| format!("failed to remove task state write probe {}", probe.display()))?;
+        fs::remove_file(&probe).with_context(|| {
+            format!(
+                "failed to remove task state write probe {}",
+                probe.display()
+            )
+        })?;
         Ok(())
     })();
     if result.is_err() {
@@ -144,10 +148,10 @@ pub fn self_heal_permissions() -> Result<()> {
 
         // watch/*/daemon.log
         let watch_dir = home.join("watch");
-        if watch_dir.is_dir() {
+        if crate::watch::stop::require_directory(&watch_dir).is_ok() {
             if let Ok(entries) = fs::read_dir(&watch_dir) {
                 for entry in entries.flatten() {
-                    if entry.path().is_dir() {
+                    if crate::watch::stop::validate_session_files(&entry.path()).is_ok() {
                         let log = entry.path().join("daemon.log");
                         if log.exists() {
                             heal_file_to_0600(&log);
@@ -169,9 +173,7 @@ fn heal_file_to_0600(path: &Path) {
         Ok(meta) => {
             let mode = meta.permissions().mode() & 0o777;
             if mode != 0o600 {
-                if let Err(e) =
-                    fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-                {
+                if let Err(e) = fs::set_permissions(path, fs::Permissions::from_mode(0o600)) {
                     eprintln!(
                         "Warning: cannot fix permissions on {}: {} — file may have been created by a different user",
                         path.display(),
@@ -346,9 +348,17 @@ mod tests {
             let probes: Vec<_> = fs::read_dir(&task)
                 .unwrap()
                 .filter_map(|entry| entry.ok())
-                .filter(|entry| entry.file_name().to_string_lossy().starts_with(".write-probe-"))
+                .filter(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".write-probe-")
+                })
                 .collect();
-            assert!(probes.is_empty(), "task-state write probe was not cleaned up");
+            assert!(
+                probes.is_empty(),
+                "task-state write probe was not cleaned up"
+            );
         });
     }
 
@@ -481,9 +491,16 @@ mod tests {
         write_secure(&path, b"{\"cap\":\"100\"}").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"cap\":\"100\"}");
         // file is 0600, its parent dir is 0700
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(
-            fs::metadata(path.parent().unwrap()).unwrap().permissions().mode() & 0o777,
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
             0o700
         );
         // overwrite replaces atomically + leaves no stray temp file

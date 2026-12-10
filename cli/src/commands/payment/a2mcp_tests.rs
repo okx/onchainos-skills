@@ -481,6 +481,7 @@ fn payment_dispatch_rejects_a2mcp_pay_time_overrides_before_signing() {
                 Some(0),
                 &[],
                 true,
+                None,
             ))
             .unwrap_err();
         assert!(selected
@@ -493,6 +494,7 @@ fn payment_dispatch_rejects_a2mcp_pay_time_overrides_before_signing() {
                 None,
                 &["count=3".into()],
                 true,
+                None,
             ))
             .unwrap_err();
         assert!(param
@@ -505,6 +507,7 @@ fn payment_dispatch_rejects_a2mcp_pay_time_overrides_before_signing() {
                 None,
                 &[],
                 false,
+                None,
             ))
             .unwrap_err();
         assert!(missing_yes

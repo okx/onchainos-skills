@@ -44,6 +44,10 @@ pub enum PaymentCommand {
         /// Omit to let the CLI auto-select (exact > aggr_deferred > first).
         #[arg(long)]
         selected_index: Option<usize>,
+        /// Cumulative Permit2 cap confirmed by the user for a period payment.
+        /// Use the value from the preceding confirming response's `.next`.
+        #[arg(long, requires = "payment_id", conflicts_with = "payload")]
+        expected_cap: Option<String>,
         /// Bind legacy payload signing to this payer instead of the selected account.
         #[arg(long, requires = "payload", conflicts_with = "payment_id")]
         from: Option<String>,
@@ -51,8 +55,8 @@ pub enum PaymentCommand {
         /// merchant on replay (two-phase mode).
         #[arg(long = "param")]
         param: Vec<String>,
-        /// Approve the fund-moving payment (bypass the confirming gate). Without
-        /// it, two-phase `pay` returns a confirming prompt (exit 2).
+        /// Approve the fund-moving payment. A period subscription still returns
+        /// its complete terms on the first call and requires the bound `.next`.
         #[arg(long, visible_alias = "force")]
         yes: bool,
     },
@@ -636,13 +640,21 @@ pub async fn execute(cmd: PaymentCommand) -> Result<()> {
             payload,
             payment_id,
             selected_index,
+            expected_cap,
             from,
             param,
             yes,
         } => {
             if let Some(pid) = payment_id {
                 // Two-phase mode: complete a previously-quoted payment.
-                cmd_pay_two_phase(&pid, selected_index, &param, yes).await
+                cmd_pay_two_phase(
+                    &pid,
+                    selected_index,
+                    &param,
+                    yes,
+                    expected_cap.as_deref(),
+                )
+                .await
             } else {
                 // Legacy sign-only mode — byte-for-byte unchanged.
                 let payload = payload
@@ -1100,11 +1112,32 @@ fn validate_payment_inputs(amount: &str, pay_to: &str, asset: &str) -> Result<u1
 /// `None` for the preference so the user's saved default asset does NOT
 /// influence which accepts entry gets signed — this command signs exactly
 /// what the caller supplied via `--payload`.
+fn reject_direct_period_payment(accepts: &Value) -> Result<()> {
+    let scheme = if let Some(entries) = accepts.as_array() {
+        payment_flow::select_accept_with_preference(entries, None)?.1
+    } else {
+        accepts
+            .get("scheme")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    if scheme
+        .as_deref()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("period"))
+    {
+        bail!(
+            "period_subscription_requires_confirmation: payment pay --payload cannot sign a period subscription; use payment quote followed by payment pay --payment-id, or payment subscription preview followed by subscribe/change"
+        );
+    }
+    Ok(())
+}
+
 async fn cmd_pay(payload: &str, selected_index: Option<usize>, from: Option<&str>) -> Result<()> {
     let (mut accepts_val, resource_val) = decode_pay_payload(payload)?;
     if let Some(i) = selected_index {
         accepts_val = select_accepts_index(&accepts_val, i)?;
     }
+    reject_direct_period_payment(&accepts_val)?;
     let (proof, entry) =
         payment_flow::sign_payment_with_preference(&accepts_val, from, None, None).await?;
     output::success(emit_pay_result(&proof, &entry, resource_val.as_ref())?);
@@ -1126,8 +1159,9 @@ async fn cmd_pay_two_phase(
     selected_index: Option<usize>,
     param: &[String],
     yes: bool,
+    expected_cap: Option<&str>,
 ) -> Result<()> {
-    let data = payment_flow::fetch_pay(payment_id, selected_index, param, yes).await?;
+    let data = payment_flow::fetch_pay(payment_id, selected_index, param, yes, expected_cap).await?;
     output::success(data);
     Ok(())
 }
@@ -4582,7 +4616,7 @@ async fn cmd_mpp_session_close(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
 
     // ── parse_eip155_chain_id ─────────────────────────────────────────
 
@@ -4718,6 +4752,33 @@ mod tests {
     }
 
     #[test]
+    fn direct_payload_rejects_only_the_selected_period_entry() {
+        let period = json!({"scheme": "period"});
+        let error = reject_direct_period_payment(&period).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("period_subscription_requires_confirmation")
+        );
+
+        let mixed = json!([
+            {"scheme": "period"},
+            {"scheme": "exact"}
+        ]);
+        assert!(reject_direct_period_payment(&mixed).is_ok());
+
+        let selected_period = select_accepts_index(&mixed, 0).unwrap();
+        assert!(reject_direct_period_payment(&selected_period).is_err());
+
+        let selected_exact = select_accepts_index(&mixed, 1).unwrap();
+        assert!(reject_direct_period_payment(&selected_exact).is_ok());
+        assert!(reject_direct_period_payment(&json!({"scheme": "upto"})).is_ok());
+        assert!(
+            reject_direct_period_payment(&json!({"scheme": "aggr_deferred"})).is_ok()
+        );
+    }
+
+    #[test]
     fn cli_x402_pay_requires_payload_or_payment_id() {
         // Neither --payload nor --payment-id → clap rejects.
         assert!(TestCli::try_parse_from(["test", "pay"]).is_err());
@@ -4728,6 +4789,15 @@ mod tests {
             TestCli::try_parse_from(["test", "pay", "--payload", "x", "--payment-id", "p"])
                 .is_err()
         );
+        assert!(TestCli::try_parse_from([
+            "test",
+            "pay",
+            "--payload",
+            "x",
+            "--expected-cap",
+            "180000000"
+        ])
+        .is_err());
     }
 
     #[test]
@@ -4742,6 +4812,8 @@ mod tests {
             "0",
             "--param",
             "orderId=1",
+            "--expected-cap",
+            "180000000",
             "--yes",
         ])
         .command
@@ -4750,6 +4822,7 @@ mod tests {
                 payment_id,
                 selected_index,
                 param,
+                expected_cap,
                 yes,
                 payload,
                 ..
@@ -4757,6 +4830,7 @@ mod tests {
                 assert_eq!(payment_id.as_deref(), Some("pay_abc"));
                 assert_eq!(selected_index, Some(0));
                 assert_eq!(param, vec!["orderId=1".to_string()]);
+                assert_eq!(expected_cap.as_deref(), Some("180000000"));
                 assert!(yes);
                 assert!(payload.is_none());
             }
@@ -4767,6 +4841,18 @@ mod tests {
             PaymentCommand::X402Pay { yes, .. } => assert!(yes),
             _ => panic!("expected X402Pay"),
         }
+    }
+
+    #[test]
+    fn cli_pay_help_describes_period_confirmation_without_bypass_language() {
+        let mut command = TestCli::command();
+        let help = command
+            .find_subcommand_mut("pay")
+            .unwrap()
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("A period subscription still returns"));
+        assert!(!help.contains("bypass the confirming gate"));
     }
 
     #[test]

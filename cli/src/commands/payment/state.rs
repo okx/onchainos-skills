@@ -145,6 +145,19 @@ pub struct ParamSpec {
     pub type_: String,
 }
 
+/// The exact x402 `period` preview generated before a payment may be signed.
+/// Persisting this record makes the first confirmation mandatory and binds its
+/// continuation to the same payer, accepts entry, terms, cap, and replay input.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PeriodConfirmationState {
+    pub accepts_index: usize,
+    pub payer: String,
+    pub expected_cap: String,
+    pub business_params: Vec<(String, String)>,
+    pub terms: crate::payment::subscription::types::SubscriptionConfirmation,
+}
+
 /// Default paid-call HTTP method for legacy state files written before the
 /// carrier/method work — preserves the historical GET behavior.
 pub fn default_http_method() -> String {
@@ -190,6 +203,10 @@ pub struct PaymentState {
     /// files (no field) deserialize to `None` → REST replay (back-compat).
     #[serde(rename = "mcpTool", default, skip_serializing_if = "Option::is_none")]
     pub mcp_tool: Option<String>,
+    /// Present only after the CLI has emitted the complete x402 period preview.
+    /// Optional so non-period and pre-feature state files remain compatible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub period_confirmation: Option<PeriodConfirmationState>,
 }
 
 /// `min(challenge_expires, created_at + MAX_QUOTE_TTL_SECS)`.
@@ -311,6 +328,7 @@ mod tests {
             method: default_http_method(),
             param_plan: vec![],
             mcp_tool: None,
+            period_confirmation: None,
         }
     }
 
@@ -406,6 +424,7 @@ mod tests {
         }"#;
         let st: PaymentState = serde_json::from_str(legacy).unwrap();
         assert_eq!(st.mcp_tool, None);
+        assert_eq!(st.period_confirmation, None);
         // A round-trip serialize omits `mcpTool` entirely (skip_serializing_if).
         let json = serde_json::to_string(&st).unwrap();
         assert!(!json.contains("mcpTool"));
@@ -419,5 +438,40 @@ mod tests {
         assert!(json.contains("\"mcpTool\":\"get_weather\""));
         let back: PaymentState = serde_json::from_str(&json).unwrap();
         assert_eq!(back.mcp_tool.as_deref(), Some("get_weather"));
+    }
+
+    #[test]
+    fn period_confirmation_round_trips_without_affecting_legacy_state() {
+        let mut st = sample_state("pid-period", "acc-1", 9_999_999_999);
+        st.period_confirmation = Some(PeriodConfirmationState {
+            accepts_index: 2,
+            payer: "0xPayer".to_string(),
+            expected_cap: "180000000".to_string(),
+            business_params: vec![("orderId".to_string(), "订单=1".to_string())],
+            terms: crate::payment::subscription::types::SubscriptionConfirmation {
+                network: "eip155:8453".into(),
+                token: "0xToken".into(),
+                merchant: "0xMerchant".into(),
+                facilitator: "0xFacilitator".into(),
+                amount_per_period: "10000000".into(),
+                period_sec: 2_592_000,
+                period_mode: 0,
+                max_periods: 12,
+                start_at: 0,
+                initial_charge_periods: 1,
+                initial_charge_amount: "50000000".into(),
+                plan_id: "pro".into(),
+                plan_tier: 2,
+                new_commitment: "160000000".into(),
+                reserved_amount: "20000000".into(),
+                permit_cap: "180000000".into(),
+                subscription_contract: "0xSubscription".into(),
+                permit2_contract: "0xPermit2".into(),
+            },
+        });
+
+        let json = serde_json::to_string(&st).unwrap();
+        let back: PaymentState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.period_confirmation, st.period_confirmation);
     }
 }

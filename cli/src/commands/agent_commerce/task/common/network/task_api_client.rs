@@ -93,14 +93,19 @@ pub struct TaskApiClient {
 
 impl TaskApiClient {
     pub fn new() -> Self {
-        let base_url = crate::endpoints::base_url().to_string();
-        let wallet = WalletApiClient::new().expect("failed to create WalletApiClient");
+        Self::try_new().expect("failed to create WalletApiClient")
+    }
 
-        Self {
+    /// Fallible construction for query commands that return stable unavailable results.
+    pub fn try_new() -> Result<Self> {
+        let base_url = crate::endpoints::base_url().to_string();
+        let wallet = WalletApiClient::new()?;
+
+        Ok(Self {
             wallet,
-            raw_http: reqwest::Client::new(),
+            raw_http: reqwest::Client::builder().build()?,
             base_url,
-        }
+        })
     }
 
     // ─── URL / path helpers ──────────────────────────────────────────────

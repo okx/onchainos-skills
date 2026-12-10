@@ -3,7 +3,7 @@ use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 
 use serde_json::Value;
 
@@ -19,7 +19,12 @@ pub fn watch_root() -> Result<PathBuf> {
 
 /// Directory for a specific watch session.
 pub fn watch_dir(id: &str) -> Result<PathBuf> {
-    Ok(watch_root()?.join(id))
+    super::stop::validate_id(id)?;
+    let root = watch_root()?;
+    if fs::symlink_metadata(&root).is_ok() {
+        super::stop::require_directory(&root).context("unsafe watch root")?;
+    }
+    Ok(root.join(id))
 }
 
 fn events_path(dir: &Path, channel: &str, file_no: u32) -> PathBuf {
@@ -46,7 +51,13 @@ fn config_path(dir: &Path) -> PathBuf {
 
 pub fn init_watch_dir(id: &str, config: &WatchConfig) -> Result<PathBuf> {
     let dir = watch_dir(id)?;
-    fs::create_dir_all(&dir)?;
+    super::stop::validate_config(config)?;
+    let root = dir.parent().context("missing watch root")?;
+    fs::create_dir_all(root)?;
+    super::stop::require_directory(root).context("unsafe watch root")?;
+    // Never overwrite an existing session (including a UUID collision or link).
+    fs::create_dir(&dir)?;
+    super::stop::validate_session_files(&dir)?;
     let cfg_json = serde_json::to_string_pretty(config)?;
     // Atomic write: tmp + rename, consistent with status/cursor writes
     let tmp = dir.join(".config.json.tmp");
@@ -59,12 +70,14 @@ pub fn init_watch_dir(id: &str, config: &WatchConfig) -> Result<PathBuf> {
 // ── PID ──────────────────────────────────────────────────────────────────────
 
 pub fn write_pid(dir: &Path, pid: u32) -> Result<()> {
+    super::stop::validate_session_files(dir)?;
     fs::write(pid_path(dir), pid.to_string())?;
     Ok(())
 }
 
 pub fn read_pid(id: &str) -> Result<u32> {
     let dir = watch_dir(id)?;
+    super::stop::validate_session_files(&dir)?;
     let s = fs::read_to_string(pid_path(&dir))?;
     Ok(s.trim().parse()?)
 }
@@ -72,6 +85,7 @@ pub fn read_pid(id: &str) -> Result<u32> {
 // ── Status ───────────────────────────────────────────────────────────────────
 
 pub fn write_status(dir: &Path, state: &str, reason: Option<&str>) -> Result<()> {
+    super::stop::validate_session_files(dir)?;
     let now = now_ms();
     let line = match reason {
         Some(r) => format!("{}|{}|{}", state, now, r),
@@ -86,6 +100,7 @@ pub fn write_status(dir: &Path, state: &str, reason: Option<&str>) -> Result<()>
 
 pub fn read_daemon_state(id: &str) -> Result<DaemonState> {
     let dir = watch_dir(id)?;
+    super::stop::validate_session_files(&dir)?;
     let status_file = status_path(&dir);
     if !status_file.exists() {
         return Ok(DaemonState::Crashed);
@@ -98,8 +113,26 @@ pub fn read_daemon_state(id: &str) -> Result<DaemonState> {
 
 pub fn read_config(id: &str) -> Result<WatchConfig> {
     let dir = watch_dir(id)?;
-    let s = fs::read_to_string(config_path(&dir))?;
-    Ok(serde_json::from_str(&s)?)
+    read_config_from_dir(&dir)
+}
+
+pub fn read_config_from_dir(dir: &Path) -> Result<WatchConfig> {
+    super::stop::validate_session_files(dir)?;
+    let config = serde_json::from_slice(
+        &fs::read(config_path(dir)).context("session config missing or inaccessible")?,
+    )
+    .context("invalid session config")?;
+    super::stop::validate_config(&config)?;
+    Ok(config)
+}
+
+pub fn validate_data_channel(dir: &Path, channel: &str) -> Result<()> {
+    super::stop::validate_channel(channel)?;
+    let config = read_config_from_dir(dir)?;
+    if !config.channels.iter().any(|c| c == channel) {
+        bail!("channel {:?} is not subscribed in this session", channel);
+    }
+    Ok(())
 }
 
 // ── Cursor ───────────────────────────────────────────────────────────────────
@@ -111,27 +144,29 @@ pub struct Cursor {
     pub offset: u64,
 }
 
-pub fn read_cursor(dir: &Path, channel: &str) -> Cursor {
+pub fn read_cursor(dir: &Path, channel: &str) -> Result<Cursor> {
+    validate_data_channel(dir, channel)?;
     let Ok(s) = fs::read_to_string(cursor_path(dir, channel)) else {
-        return Cursor {
+        return Ok(Cursor {
             file_no: 0,
             offset: 0,
-        };
+        });
     };
     let parts: Vec<&str> = s.trim().splitn(2, '|').collect();
     if parts.len() == 2 {
         let file_no = parts[0].parse().unwrap_or(0);
         let offset = parts[1].parse().unwrap_or(0);
-        Cursor { file_no, offset }
+        Ok(Cursor { file_no, offset })
     } else {
-        Cursor {
+        Ok(Cursor {
             file_no: 0,
             offset: 0,
-        }
+        })
     }
 }
 
 pub fn write_cursor(dir: &Path, channel: &str, file_no: u32, offset: u64) -> Result<()> {
+    validate_data_channel(dir, channel)?;
     let tmp = dir.join(format!(".cursor.{}.tmp", channel));
     fs::write(&tmp, format!("{}|{}", file_no, offset))?;
     fs::rename(&tmp, cursor_path(dir, channel))?;
@@ -142,6 +177,7 @@ pub fn write_cursor(dir: &Path, channel: &str, file_no: u32, offset: u64) -> Res
 
 /// Append events to events.<channel>.0.jsonl, rotating if needed.
 pub fn append_events(dir: &Path, channel: &str, events: &[Value]) -> Result<()> {
+    validate_data_channel(dir, channel)?;
     if events.is_empty() {
         return Ok(());
     }
@@ -196,7 +232,7 @@ pub struct PollResult {
 
 /// Read up to `limit` complete lines from the events files for a specific channel.
 pub fn read_events_from_cursor(dir: &Path, channel: &str, limit: usize) -> Result<PollResult> {
-    let mut cursor = read_cursor(dir, channel);
+    let mut cursor = read_cursor(dir, channel)?;
     let mut events = Vec::new();
     let mut per_event_cursors = Vec::new();
 
@@ -214,7 +250,7 @@ pub fn read_events_from_cursor(dir: &Path, channel: &str, limit: usize) -> Resul
     };
 
     if rotated {
-        let rotated_path = events_path(dir, channel, cursor.file_no + 1);
+        let rotated_path = events_path(dir, channel, cursor.file_no.saturating_add(1));
         if rotated_path.exists() {
             drain_file(&rotated_path, cursor.offset, limit, &mut events, None)?;
             // We don't persist a cursor into the rotated file;
@@ -328,14 +364,20 @@ pub struct WatchEntry {
 
 pub fn list_watches() -> Result<Vec<WatchEntry>> {
     let root = watch_root()?;
-    if !root.exists() {
+    let Some(_checked_root) = super::stop::StopRoot::open()? else {
         return Ok(vec![]);
-    }
+    };
     let mut entries = Vec::new();
     for entry in fs::read_dir(&root)? {
         let entry = entry?;
         let id = entry.file_name().to_string_lossy().to_string();
         if !id.starts_with("ws_") && !id.starts_with("watch_") {
+            continue;
+        }
+        // Reuse/list only validated sessions; never read a linked or forged entry.
+        if super::stop::validate_id(&id).is_err()
+            || super::stop::validate_session_files(&entry.path()).is_err()
+        {
             continue;
         }
         let state = read_daemon_state(&id).unwrap_or(DaemonState::Crashed);
@@ -372,6 +414,7 @@ pub fn now_ms() -> u64 {
 /// Return the most recent mtime (as unix ms) across all `cursor.*` files in `dir`.
 /// Returns `None` if no cursor files exist (session has never been polled).
 pub fn last_poll_time(dir: &Path) -> Option<u64> {
+    super::stop::validate_session_files(dir).ok()?;
     let mut latest: Option<u64> = None;
     let entries = fs::read_dir(dir).ok()?;
     for entry in entries.flatten() {
@@ -393,6 +436,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn creation_validates_config_and_preserves_existing_session() {
+        let _lock = crate::home::TEST_ENV_MUTEX.lock().unwrap();
+        let temp =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        std::env::set_var("ONCHAINOS_HOME", temp.path());
+        let config: WatchConfig =
+            serde_json::from_value(serde_json::json!({"channels":["price"],"created_at":0}))
+                .unwrap();
+        assert!(init_watch_dir("../outside", &config).is_err());
+        let mut invalid: WatchConfig =
+            serde_json::from_value(serde_json::json!({"channels":["price"],"created_at":0}))
+                .unwrap();
+        invalid.channels = vec!["../outside".into()];
+        assert!(init_watch_dir("ws_abc123", &invalid).is_err());
+        assert!(!temp.path().join("watch").exists());
+        let dir = init_watch_dir("ws_abc123", &config).unwrap();
+        let original = fs::read(dir.join("config.json")).unwrap();
+        assert!(init_watch_dir("ws_abc123", &config).is_err());
+        assert_eq!(fs::read(dir.join("config.json")).unwrap(), original);
+        std::env::remove_var("ONCHAINOS_HOME");
+    }
+
+    #[test]
+    fn daemon_append_rejects_unsafe_and_unsubscribed_channels() {
+        let temp =
+            tempfile::tempdir_in(Path::new(env!("CARGO_MANIFEST_DIR")).join("target")).unwrap();
+        let dir = temp.path();
+        fs::write(
+            dir.join("config.json"),
+            serde_json::json!({"channels":["price"],"created_at":0}).to_string(),
+        )
+        .unwrap();
+        for channel in ["../outside", "C:wallets", "trades"] {
+            assert!(append_events(dir, channel, &[serde_json::json!({"n":1})]).is_err());
+        }
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        append_events(dir, "price", &[serde_json::json!({"n":1})]).unwrap();
+        assert_eq!(
+            read_events_from_cursor(dir, "price", 1).unwrap().events,
+            vec![serde_json::json!({"n":1})]
+        );
+    }
+
+    #[test]
     fn read_truncates_token_metadata_from_legacy_event_files() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("target")
@@ -404,6 +491,11 @@ mod tests {
         }
         fs::create_dir_all(&dir).unwrap();
         let channel = "dex-token-trades";
+        fs::write(
+            dir.join("config.json"),
+            serde_json::json!({"channels":[channel], "created_at":0}).to_string(),
+        )
+        .unwrap();
         let legacy = serde_json::json!({
             "symbol": "s".repeat(81),
             "token": {"tokenName": "é".repeat(81)}

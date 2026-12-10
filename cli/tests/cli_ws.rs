@@ -63,17 +63,21 @@ fn ws_run_daemon_it_103_corrupt_config_errors() {
     // using a default config (spec §3, §8.5 #11). `ws run-daemon` is the
     // hidden daemon entry.
     let (_tmp, home) = fresh_home(SANDBOX_STEM);
-    let watch_dir = home.join("watch").join("it-watch-corrupt");
+    let watch_dir = home.join("watch").join("ws_abc123");
     fs::create_dir_all(&watch_dir).expect("create watch session dir");
     fs::write(watch_dir.join("config.json"), b"{ this is not valid json ]")
         .expect("write corrupt watch config.json");
 
     let output = scrubbed(&mut onchainos(), &home)
-        .args(["ws", "run-daemon", "--id", "it-watch-corrupt"])
+        .args(["ws", "run-daemon", "--id", "ws_abc123"])
         .output()
         .expect("run onchainos ws run-daemon");
 
-    assert_eq!(output.status.code(), Some(1), "corrupt watch config must exit 1");
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "corrupt watch config must exit 1"
+    );
     let json = parse_stdout_json(&output);
     assert_eq!(json["ok"], Value::Bool(false));
 
@@ -161,7 +165,12 @@ fn ws_channel_info_it_204_no_cwd_leak() {
 
     let output = scrubbed(&mut onchainos(), &home)
         .current_dir(&cwd)
-        .args(["ws", "channel-info", "--channel", "kol_smartmoney-tracker-activity"])
+        .args([
+            "ws",
+            "channel-info",
+            "--channel",
+            "kol_smartmoney-tracker-activity",
+        ])
         .output()
         .expect("run onchainos ws channel-info");
 

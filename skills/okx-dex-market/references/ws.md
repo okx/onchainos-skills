@@ -21,6 +21,9 @@ onchainos ws list                                  # list sessions
 onchainos ws stop [--id <ID>]                      # stop session(s)
 ```
 
+Use the session ID returned by `ws start` (`ws_` plus six lowercase hexadecimal digits).
+If `--channel` is omitted, poll uses its first configured channel.
+
 ### Channel Quick Reference
 
 | Channel | Group | Pattern | Required Params |

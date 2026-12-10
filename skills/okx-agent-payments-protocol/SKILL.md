@@ -4,7 +4,7 @@ description: "Handle agent payments and paid endpoints via x402, MPP, payment li
 license: MIT
 metadata:
   author: okx
-  version: "4.6.14"
+  version: "4.6.15"
   homepage: "https://web3.okx.com"
 ---
 
@@ -77,14 +77,14 @@ Each 402 signal (or paymentId) → CLI command → reference. Detailed gating + 
 | Signal | Command | Reference |
 |---|---|---|
 | 402 + `PAYMENT-REQUIRED` (v2) / body `x402Version` (v1) — one **or many** `accepts[]` schemes (`exact` / `exact`+Permit2 / `upto` / `aggr_deferred`) | **Primary — Path A:** `payment quote <url>` → confirm → `payment pay --payment-id --yes`. Single-scheme and multi-scheme take the **same** quote flow (the CLI decodes, converts, balance-checks, signs, **replays**, and returns the receipt). Even if you already curled the raw 402, re-enter via `payment quote <url>` — never assemble a header by hand and never jump straight to sign-only. **Compat only:** `payment pay --payload [--selected-index]` (sign-only + manual replay) when `quote` is unavailable. | Success path loads **no** reference. `references/accepts-schemes.md` only for: post-pay scheme-specific receipt reading, `Permit2 allowance insufficient` one-time approve, `pay-local`, the `pay --payload` compat path, or legacy x402 v1 (the CLI-output field tells you which scheme — `permit2Authorization` = `upto` / `exact`+Permit2, `sessionCert` = `aggr_deferred`, `authorization` = `exact`) |
-| 402 offer with an `accepts[]` entry whose `scheme == "period"` (a.k.a. `permit2_subscription`) — recurring/subscription billing | `payment subscription subscribe/access/change/cancel/cancel-pending/my-subscriptions/allowance-status` | `references/subscription.md` |
+| 402 offer with an `accepts[]` entry whose `scheme == "period"` (a.k.a. `permit2_subscription`) — recurring/subscription billing | Prefer `payment subscription subscribe/access/change/cancel/cancel-pending/my-subscriptions/allowance-status`. If `payment quote` already returned a generic `paymentId`, its `payment pay` continuation adds a mandatory complete-terms confirmation before signing. | `references/subscription.md` |
 | 402 + `WWW-Authenticate: Payment` **with `protocol="app/1"`** (any intent: `charge` / `upto` / `session` / `subscription`) | `payment app charge` / `app upto` / `app session ...` / `app subscription ...` | `references/app.md` |
 | 402 + `WWW-Authenticate: Payment`, `intent="charge"` (no `protocol=app/1` → MPP) | `payment charge --challenge` | `references/charge.md` |
 | 402 + `WWW-Authenticate: Payment`, `intent="session"` (no `protocol=app/1` → MPP; or mid-session `channel_id`) | `payment session open/voucher/topup/close` | `references/session.md` |
 | paymentId / `a2a_…` link / create-or-check payment link | `payment a2a-pay create/pay/status` | `references/a2a_charge.md` |
 | A2MCP / 402 endpoint URL, "pay this endpoint", entry A/B payment node | `payment quote <url> [--param k=v ...] [--method GET \| POST \| ...]` | (inline — Path A) |
 | A2MCP **MCP-transport** endpoint (URL ends `/mcp` or `/sse`, returns `text/event-stream` / JSON-RPC, or you have a tool name) | `payment quote <url>` (discovery → `mcpTools[]`) → `payment quote <url> --tool <name> --param k=v` (trigger 402) → `payment pay --payment-id <id> --yes` | `references/a2mcp-mcp.md` |
-| User confirmed the quoted payment (currency/amount/scheme chosen) | `payment pay --payment-id <id> [--selected-index <n>] --yes` | (inline — Path A) |
+| User confirmed the quoted payment (currency/amount/scheme chosen) | `payment pay --payment-id <id> [--selected-index <n>] --yes`. For `period`, the first call still returns the complete subscription confirmation. Show it and obtain explicit confirmation before running `.next`. | (inline — Path A; load `references/subscription.md` for `period`) |
 | Need to decode a `PAYMENT-RESPONSE` header or a charge receipt | `payment decode-receipt (--header <b64> \| --receipt <json>)` | (inline — read-only) |
 
 > **Don't load a reference on the success path.** On the primary Path A flow, `onchainos payment pay --payment-id --yes` signs, replays, and returns the settled receipt directly — skip `references/accepts-schemes.md` entirely (this holds for a single `accepts[]` scheme exactly as for multi-scheme). On the compat `pay --payload` path the CLI returns an `authorization_header` you replay yourself — same rule, no reference on success. Load `references/accepts-schemes.md` only on a **failure / legacy** path: `Permit2 allowance insufficient` → `references/accepts-schemes.md` (one-time approve), or a legacy x402 v1 raw proof → its "Legacy: x402 v1" section. `charge` / `session` / `a2a_charge` are always loaded — those are multi-phase flows.
@@ -98,8 +98,10 @@ Each 402 signal (or paymentId) → CLI command → reference. Detailed gating + 
 ## Path A (accepts-based): quote → confirm → pay — PREFERRED 2-round flow
 
 **For an `accepts`-based 402 / A2MCP endpoint, the CLI does all mechanical work.
-You do exactly two reasoning rounds.** (For `WWW-Authenticate: Payment` charge /
-session challenges, skip this and use the protocol-detection steps below.)
+You normally do two reasoning rounds.** A selected `period` offer adds one
+subscription-terms confirmation because the quote amount is not the signed
+recurring commitment. For `WWW-Authenticate: Payment` charge / session
+challenges, skip this and use the protocol-detection steps below.
 
 ### Step A1 — Extract params (round 1)
 From the user prompt (Entry A) or the task payment node (Entry B), extract the
@@ -133,24 +135,31 @@ candidates, and writes a `paymentId`.
 Read `data`:
 - `summary` — the human one-liner. `needsConfirm` is always true here.
 - `candidates[]` (with `recommended:true`) and `alternatives[]` — the ranked schemes. Each carries `acceptsIndex` — its position in `accepts[]` (the ranked order differs from `accepts[]`, so never treat a candidate's list position as the index).
-- Every candidate also carries `balanceStatus` (`sufficient` / `insufficient` / `unavailable`), `availableAmount`, `requiredAmount`, and `shortfall`. Before the user selects a method, display only the status and (when insufficient) the shortfall alongside each method — **do not display `depositAddress`, generate a QR, or send a funding notice yet**.
+- Every non-`period` candidate also carries `balanceStatus` (`sufficient` / `insufficient` / `unavailable`), `availableAmount`, `requiredAmount`, and `shortfall`. Before the user selects a non-`period` method, display only the status and (when insufficient) the shortfall alongside each method — **do not display `depositAddress`, generate a QR, or send a funding notice yet**. A `period` candidate omits all fields derived from `accepts.amount`; do not infer an amount or balance status for it.
 - `missingParams[]` + `merchantBody` — params the CLI could not fill; find the rest in `merchantBody`.
 - `walletError` — if `login_required`, tell the user to log in, then re-quote.
 - `recommended:null` on every candidate ⇒ no balance anywhere; present the list and ask.
 
 ### Step A3 — Confirm (round 2) — MANDATORY, never skip
-Confirm the **full** payment terms — the same set Step A4 shows, so the buyer
-always sees where the money goes before signing. Use `AskUserQuestion` for a
-sufficient candidate; the insufficient-candidate funding card described below
-replaces it as the one confirmation surface:
+For non-`period`, confirm the full payment terms below. For `period`, confirm
+only the recurring-payment method, network, and token at this step. Do not show
+`decodedChallenge.recipient` for `period`; in a mixed offer it can belong to a
+different candidate. Step A4 supplies the authoritative merchant and complete
+monetary terms before any signature. Use
+`AskUserQuestion` for a sufficient non-`period` candidate; its
+insufficient-candidate funding card replaces this confirmation surface:
 - **Network**: `chainName` (`chainId`) of the chosen candidate
-- **Token / amount**: `amountHuman` `tokenSymbol` (for the `upto` scheme this is an
-  authorization cap — render it as "up to `amountHuman`", not a fixed charge)
+- **Token / amount**: for non-`period`, show `amountHuman` `tokenSymbol` (for the
+  `upto` scheme this is an authorization cap — render it as "up to
+  `amountHuman`", not a fixed charge). For `period`, show the token but no amount.
+  Continue to Step A4 to obtain the complete subscription confirmation. Never
+  display `accepts.amount`, including when an older CLI returns it.
 - **Scheme**: the chosen candidate's `scheme`
-- **Pay to**: the challenge `recipient` (the `payTo` address)
+- **Pay to**: for non-`period`, the challenge `recipient` (the `payTo` address).
+  For `period`, omit it here and show the merchant from Step A4.
 - any `missingParams`
 
-If the selected candidate is `insufficient`, use one funding-first card:
+If a selected non-`period` candidate is `insufficient`, use one funding-first card:
 
 1. Run `onchainos agent funding-notice --chain <chainName> --currency <tokenSymbol> --available <availableAmount> --required <requiredAmount> --shortfall <shortfall> --deposit-address <depositAddress> --deposit-chain <chainName> --reason payment-402 --format json`.
 2. Localize `contentCanonical`, preserving balance, address, four funding
@@ -176,6 +185,24 @@ entry the user approved. **You MUST stop and confirm before paying — do not au
 Run: `onchainos payment pay --payment-id <id> --selected-index <n> --yes [--param key=value ...]`
 `--yes` is required (the fund-moving confirming gate). `pay` signs the quoted payload,
 replays, and returns the receipt — it never re-fetches the 402. Read `data.status`:
+- For `period`, the first `pay` call returns `confirming:true` with
+  `scene=x402_period_subscription`, even when the command included `--yes`.
+  Show the complete message and ask for explicit confirmation. Run the returned
+  `.next` command only after confirmation. The message does not show
+  `accepts.amount` because it is not a signed subscription amount. It shows the
+  initial charge, recurring amount, new commitment, existing reserved amount,
+  final cumulative Permit2 authorization, and signing contracts. Run `.next`
+  exactly because its `--expected-cap` requires the freshly calculated
+  cumulative authorization to equal the amount the buyer confirmed. The CLI
+  stores any `--param` values from this first call and reuses them for `.next`.
+  Do not add or change parameters in the continuation.
+- If the cumulative `period` authorization changes before signing, stop on
+  `payment_terms_changed`. Run `payment pay` again without `--expected-cap`,
+  show the refreshed confirmation, and ask again.
+- If `period_confirmation_changed` appears, the payer, selected offer, cap, or
+  business parameters no longer match the displayed terms. Run `payment pay`
+  again without `--expected-cap`, include the intended `--param` values, and
+  ask the user to confirm the new preview.
 - `success` → report `txHash`; (Entry B) the task system marks the node paid.
 - `failed` → surface `data.error`; offer retry.
 - `pending` → poll / await terminal, then continue.
@@ -372,9 +399,9 @@ onchainos wallet status
 
 | Path | Action |
 |---|---|
-| **`accepts`-based** (`PAYMENT-REQUIRED` header v2 / `x402Version` body v1) | **Primary — Path A:** you should already be on the `payment quote <url>` → confirm → `payment pay --payment-id --yes` flow (top of Path A); it signs, replays, and returns the receipt — no hand-assembly, and no reference load on success. This is identical for a single `accepts[]` scheme and for multi-scheme.<br>**Compat / fallback only** (`quote` unavailable, or an explicit legacy request): run `onchainos payment pay --payload '<raw_402 from Step A3>'`. If Step A3.5 ran and the user picked an accepts-based candidate, add `--selected-index <index in decoded.accepts>` so the CLI signs exactly that entry; omit it for a single candidate (CLI auto-selects). The CLI decodes, signs from the selected account, and returns `{authorization_header, header_name, scheme, wallet}` — **no hand-assembly**; then go to Replay below.<br>If the user picked the local-key fallback, run `onchainos payment pay-local --payload '<raw_402>'` instead (same success rule; supports `exact + EIP-3009`, `exact + Permit2`, and `upto` — `aggr_deferred` is TEE-only).<br>**`Permit2 allowance insufficient` error** (`upto` / `exact`+permit2, first payment for that token) → load **`references/accepts-schemes.md`** for the one-time approve, then retry the pay.<br>**Legacy v1** — CLI returns a raw proof (`signature`+`authorization`, no `authorization_header`) → load **`references/accepts-schemes.md`** and follow its "Legacy: x402 v1" section to assemble the `X-PAYMENT` header. |
+| **`accepts`-based** (`PAYMENT-REQUIRED` header v2 / `x402Version` body v1) | **Primary — Path A:** you should already be on the `payment quote <url>` → confirm → `payment pay --payment-id --yes` flow (top of Path A); it signs, replays, and returns the receipt — no hand-assembly, and no reference load on success. This is identical for a single `accepts[]` scheme and for multi-scheme.<br>**Compat / fallback only** (`quote` unavailable, or an explicit legacy request): run `onchainos payment pay --payload '<raw_402 from Step A3>'`. If Step A3.5 ran and the user picked an accepts-based candidate, add `--selected-index <index in decoded.accepts>` so the CLI signs exactly that entry; omit it for a single candidate (CLI auto-selects). The CLI decodes, signs from the selected account, and returns `{authorization_header, header_name, scheme, wallet}` — **no hand-assembly**; then go to Replay below. This compatibility path rejects the payment only when the final selected entry uses `scheme=period`; use the dedicated subscription flow for recurring payments.<br>If the user picked the local-key fallback, run `onchainos payment pay-local --payload '<raw_402>'` instead (same success rule; supports `exact + EIP-3009`, `exact + Permit2`, and `upto` — `aggr_deferred` is TEE-only).<br>**`Permit2 allowance insufficient` error** (`upto` / `exact`+permit2, first payment for that token) → load **`references/accepts-schemes.md`** for the one-time approve, then retry the pay.<br>**Legacy v1** — CLI returns a raw proof (`signature`+`authorization`, no `authorization_header`) → load **`references/accepts-schemes.md`** and follow its "Legacy: x402 v1" section to assemble the `X-PAYMENT` header. |
 
-| `period` (subscription / `permit2_subscription`) | Load **`references/subscription.md`** at "Decide operation" (subscribe vs access vs change vs cancel). First-time offer → `payment subscription subscribe`; already-active resource → `payment subscription access` (never re-subscribe); upgrade/downgrade → `change`; teardown → `cancel` / `cancel-pending`. |
+| `period` (subscription / `permit2_subscription`) | Load **`references/subscription.md`** at "Decide operation" (subscribe vs access vs change vs cancel). Before `subscribe` or `change`, run `payment subscription preview` and confirm its cumulative cap. Pass the returned `expectedCapAtomic` as the required `--expected-cap`. Already-active resource → `payment subscription access` (never re-subscribe); teardown → `cancel` / `cancel-pending`. |
 | **`WWW-Authenticate: Payment`, `intent="charge"`** | Load **`references/charge.md`** at "Decide mode". |
 | **`WWW-Authenticate: Payment`, `intent="session"`** | Load **`references/session.md`** at "Phase S1: Open Channel" (or jump to S2 / S2b / S3 if the user is mid-session with an active `channel_id`). |
 
@@ -438,6 +465,8 @@ After a successful payment + response, suggest conversationally:
 | Just completed | Suggest |
 |---|---|
 | `payment quote` returned `needsConfirm:true` | Confirm once: use `AskUserQuestion` when sufficient, or the adaptive QR-enriched confirmation (`image-notify` PNG / `terminal-unicode`) when insufficient; then `payment pay --payment-id <id> --selected-index <n> --yes` |
+| `payment pay` returned `scene=x402_period_subscription` | Show the complete subscription terms. Ask for explicit confirmation. Run `.next` only after confirmation. |
+| X402 `period` `payment pay` returned `status:"recovery_required"` | Load `references/subscription.md` and follow its `recovery_required` handling. |
 | `payment quote` returned `data.mcpTools[]` (MCP-transport, no `paymentId`) | pick a tool per the user's intent, then `payment quote <url> --tool <name> --param k=v …` to trigger the 402 (see `references/a2mcp-mcp.md`) |
 | `payment pay` returned `status:"success"` | Report `txHash`; if a `PAYMENT-RESPONSE` header is present, `payment decode-receipt --header <b64>` |
 | `payment pay` returned `status:"pending"` | `payment a2a-pay status --payment-id <id> --wait` (a2a) or await the facilitator callback |

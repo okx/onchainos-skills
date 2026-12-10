@@ -584,6 +584,7 @@ fn agent_sub(cmd: &crate::commands::agent_commerce::AgentCommand) -> String {
         AgentCommand::AutotradeGuideConsentNew { .. } => "autotrade-guide-consent-new".into(),
         AgentCommand::AutotradeGuideConsentUpdate { .. } => "autotrade-guide-consent-update".into(),
         AgentCommand::AutotradeGuidePrepare { .. } => "autotrade-guide-prepare".into(),
+        AgentCommand::GuideCheck { .. } => "guide-check".into(),
         AgentCommand::AutotradeDirectClaim { .. } => "autotrade-direct-claim".into(),
         AgentCommand::AutotradeDirectFinalize { .. } => "autotrade-direct-finalize".into(),
         AgentCommand::AutotradeOutcomeFlush { .. } => "autotrade-outcome-flush".into(),
@@ -897,6 +898,7 @@ fn subscription_sub(
 ) -> &'static str {
     use crate::commands::payment::subscription::SubscriptionCommand;
     match c {
+        SubscriptionCommand::Preview { .. } => "preview",
         SubscriptionCommand::Subscribe { .. } => "subscribe",
         SubscriptionCommand::Access { .. } => "access",
         SubscriptionCommand::Change { .. } => "change",

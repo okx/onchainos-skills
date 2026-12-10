@@ -462,18 +462,57 @@ pub(crate) fn prepare_resolved_entry(
     tier: Option<PaymentTier>,
     preferred: Option<&crate::payment_cache::PaymentDefault>,
 ) -> Result<(Value, ResolvedEntry)> {
-    let (mut entry, scheme) = match accepts.as_array() {
+    let (entry, scheme) = match accepts.as_array() {
         Some(arr) => select_accept_with_preference(arr, preferred)?,
         None => (
             accepts.clone(),
             accepts["scheme"].as_str().map(|s| s.to_string()),
         ),
     };
+    resolve_selected_entry(entry, scheme, tier)
+}
+
+fn resolve_selected_entry(
+    mut entry: Value,
+    scheme: Option<String>,
+    tier: Option<PaymentTier>,
+) -> Result<(Value, ResolvedEntry)> {
     let params = resolve_entry(&entry, scheme, tier)?;
     if entry.get("amount").map(Value::is_object).unwrap_or(false) {
         entry["amount"] = json!(params.amount);
     }
     Ok((entry, params))
+}
+
+#[derive(Debug)]
+enum PreparedSigningEntry {
+    Period { entry: Value },
+    Generic { entry: Value, params: ResolvedEntry },
+}
+
+/// Select the entry used for signing. A `period` entry deliberately bypasses
+/// the generic amount resolver because its signed monetary terms live in
+/// `extra.subscription` rather than `accepts.amount`.
+fn prepare_signing_entry(
+    accepts: &Value,
+    tier: Option<PaymentTier>,
+    preferred: Option<&crate::payment_cache::PaymentDefault>,
+) -> Result<PreparedSigningEntry> {
+    let (entry, scheme) = match accepts.as_array() {
+        Some(arr) => select_accept_with_preference(arr, preferred)?,
+        None => (
+            accepts.clone(),
+            accepts["scheme"].as_str().map(str::to_string),
+        ),
+    };
+    if scheme
+        .as_deref()
+        .is_some_and(|value| value.eq_ignore_ascii_case("period"))
+    {
+        return Ok(PreparedSigningEntry::Period { entry });
+    }
+    let (entry, params) = resolve_selected_entry(entry, scheme, tier)?;
+    Ok(PreparedSigningEntry::Generic { entry, params })
 }
 
 /// Classify a resolved accepts entry into a Permit2 routing decision.
@@ -587,10 +626,65 @@ pub async fn sign_payment_with_preference(
     tier: Option<PaymentTier>,
     preferred: Option<&crate::payment_cache::PaymentDefault>,
 ) -> Result<(PaymentProof, Value)> {
-    let (entry, params) = prepare_resolved_entry(accepts, tier, preferred)?;
+    sign_payment_with_subscription_cap(accepts, from, tier, preferred, None).await
+}
+
+struct SignedPayment {
+    proof: PaymentProof,
+    entry: Value,
+    period_subscription: Option<crate::payment::subscription::sign::SignedSubscription>,
+}
+
+fn require_confirmed_period_cap(expected_cap: Option<&str>) -> Result<&str> {
+    expected_cap.ok_or_else(|| {
+        anyhow!(
+            "period_subscription_requires_confirmation: show and confirm the complete subscription terms before signing"
+        )
+    })
+}
+
+/// Signing core with a buyer-confirmed x402 subscription cap. The value is
+/// optional only because non-period schemes do not use it; every `period`
+/// caller fails closed unless it supplies the confirmed cap.
+async fn sign_payment_with_subscription_cap(
+    accepts: &Value,
+    from: Option<&str>,
+    tier: Option<PaymentTier>,
+    preferred: Option<&crate::payment_cache::PaymentDefault>,
+    expected_subscription_cap: Option<&str>,
+) -> Result<(PaymentProof, Value)> {
+    let signed = sign_payment_with_subscription_context(
+        accepts,
+        from,
+        tier,
+        preferred,
+        expected_subscription_cap,
+    )
+    .await?;
+    Ok((signed.proof, signed.entry))
+}
+
+async fn sign_payment_with_subscription_context(
+    accepts: &Value,
+    from: Option<&str>,
+    tier: Option<PaymentTier>,
+    preferred: Option<&crate::payment_cache::PaymentDefault>,
+    expected_subscription_cap: Option<&str>,
+) -> Result<SignedPayment> {
+    let prepared = prepare_signing_entry(accepts, tier, preferred)?;
+    if matches!(&prepared, PreparedSigningEntry::Period { .. }) {
+        require_confirmed_period_cap(expected_subscription_cap)?;
+    }
+    let network = match &prepared {
+        PreparedSigningEntry::Period { entry } => entry
+            .get("network")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("missing 'network' in accepts entry"))?,
+        PreparedSigningEntry::Generic { params, .. } => &params.network,
+    };
 
     let access_token = ensure_tokens_refreshed().await?;
-    let real_chain_id = parse_eip155_chain_id(&params.network)?;
+    let real_chain_id = parse_eip155_chain_id(network)?;
 
     let chain_entry = crate::commands::agentic_wallet::chain::get_chain_by_real_chain_index(
         &real_chain_id.to_string(),
@@ -612,39 +706,42 @@ pub async fn sign_payment_with_preference(
         crate::commands::agentic_wallet::transfer::resolve_address(&wallets, from, chain_name)?;
     let payer_addr = &addr_info.address;
 
+    // Subscription scheme: route to the dedicated double-sign (terms +
+    // PermitSingle). `sign_subscribe` handles its own allowance-status fetch /
+    // EIP-712, so it does not go through the Permit2/upto allowance block below.
+    let (entry, params) = match prepared {
+        PreparedSigningEntry::Period { entry } => {
+            let expected_subscription_cap =
+                require_confirmed_period_cap(expected_subscription_cap)?;
+            let signed = crate::payment::subscription::sign::sign_subscribe_with_cap(
+                &chain_index,
+                real_chain_id,
+                payer_addr,
+                &entry,
+                Some(expected_subscription_cap),
+            )
+            .await?;
+            let terms = serde_json::to_value(&signed.payload.terms)?;
+            let permit_single = serde_json::to_value(&signed.payload.permit)?;
+            let proof = PaymentProof::Subscription {
+                terms,
+                permit_single,
+                terms_signature: signed.payload.terms_signature.clone(),
+                permit_single_signature: signed.payload.permit_signature.clone(),
+            };
+            return Ok(SignedPayment {
+                proof,
+                entry,
+                period_subscription: Some(signed),
+            });
+        }
+        PreparedSigningEntry::Generic { entry, params } => (entry, params),
+    };
+
     // Permit2 / upto branch — both require a prior PERMIT2 approve; we
     // pre-check allowance so an insufficient approval surfaces here rather
     // than as an on-chain settle revert.
     let (is_upto, is_exact_permit2) = detect_permit2_route(&entry, &params);
-
-    // Subscription scheme: route to the dedicated double-sign (terms +
-    // PermitSingle). `sign_subscribe` handles its own allowance-status fetch /
-    // EIP-712, so it does not go through the Permit2/upto allowance block below.
-    let is_subscription = params
-        .scheme
-        .as_deref()
-        .map(|s| s.eq_ignore_ascii_case("period"))
-        .unwrap_or(false);
-    if is_subscription {
-        let signed = crate::payment::subscription::sign::sign_subscribe(
-            &chain_index,
-            real_chain_id,
-            payer_addr,
-            &entry,
-        )
-        .await?;
-        let terms = serde_json::to_value(&signed.payload.terms)?;
-        let permit_single = serde_json::to_value(&signed.payload.permit)?;
-        return Ok((
-            PaymentProof::Subscription {
-                terms,
-                permit_single,
-                terms_signature: signed.payload.terms_signature,
-                permit_single_signature: signed.payload.permit_signature,
-            },
-            entry,
-        ));
-    }
 
     if is_upto || is_exact_permit2 {
         preflight_permit2_allowance(&chain_index, &params.asset, payer_addr, &params.amount)
@@ -666,14 +763,15 @@ pub async fn sign_payment_with_preference(
             let payload =
                 crate::payment::permit2::sign::sign_exact_permit2(&chain_index, payer_addr, &input)
                     .await?;
-            return Ok((
-                PaymentProof::Permit2 {
+            return Ok(SignedPayment {
+                proof: PaymentProof::Permit2 {
                     signature: payload.signature,
                     permit2_authorization: serde_json::to_value(&payload.permit2_authorization)
                         .context("serialize Permit2Authorization")?,
                 },
                 entry,
-            ));
+                period_subscription: None,
+            });
         }
 
         // upto requires `extra.facilitatorAddress` — enforced on chain via
@@ -704,14 +802,15 @@ pub async fn sign_payment_with_preference(
         let payload =
             crate::payment::permit2::sign::sign_upto_permit2(&chain_index, payer_addr, &input)
                 .await?;
-        return Ok((
-            PaymentProof::Upto {
+        return Ok(SignedPayment {
+            proof: PaymentProof::Upto {
                 signature: payload.signature,
                 permit2_authorization: serde_json::to_value(&payload.permit2_authorization)
                     .context("serialize UptoPermit2Authorization")?,
             },
             entry,
-        ));
+            period_subscription: None,
+        });
     }
 
     // ── EIP-3009 / aggr_deferred branch (unchanged) ──────────────
@@ -792,14 +891,15 @@ pub async fn sign_payment_with_preference(
     });
 
     if is_deferred {
-        Ok((
-            PaymentProof::Eip3009 {
+        Ok(SignedPayment {
+            proof: PaymentProof::Eip3009 {
                 signature: session_signature_b64,
                 authorization,
                 session_cert: Some(session_cert.clone()),
             },
             entry,
-        ))
+            period_subscription: None,
+        })
     } else {
         let mut signed_hash_body = base_fields.clone();
         signed_hash_body["domainHash"] = json!(domain_hash);
@@ -819,14 +919,15 @@ pub async fn sign_payment_with_preference(
             .as_str()
             .ok_or_else(|| anyhow!("missing signature in sign-msg response"))?;
 
-        Ok((
-            PaymentProof::Eip3009 {
+        Ok(SignedPayment {
+            proof: PaymentProof::Eip3009 {
                 signature: eip3009_signature.to_string(),
                 authorization,
                 session_cert: None,
             },
             entry,
-        ))
+            period_subscription: None,
+        })
     }
 }
 
@@ -1450,7 +1551,7 @@ struct PayResult {
     #[serde(rename = "paymentId")]
     payment_id: String,
     scheme: String,
-    /// `success` | `failed` | `pending`.
+    /// `success` | `failed` | `pending` | `recovery_required`.
     status: String,
     #[serde(rename = "txHash")]
     tx_hash: Option<String>,
@@ -1548,6 +1649,174 @@ fn pay_confirming(
     }
 }
 
+fn selected_accept_for_signing<'a>(
+    st: &'a PaymentState,
+    selected_index: Option<usize>,
+) -> Result<(usize, &'a Value)> {
+    if let Some(index) = selected_index {
+        return st
+            .raw_accepts
+            .get(index)
+            .map(|entry| (index, entry))
+            .ok_or_else(|| anyhow!("invalid_input: --selected-index {index} is out of range"));
+    }
+    let (selected, _) = select_accept_with_preference(&st.raw_accepts, None)?;
+    let index = st
+        .raw_accepts
+        .iter()
+        .position(|entry| entry == &selected)
+        .ok_or_else(|| anyhow!("selected accepts entry is missing from payment state"))?;
+    Ok((index, &st.raw_accepts[index]))
+}
+
+fn readable_subscription_amount(atomic: &str, decimals: u32, symbol: &str) -> String {
+    crate::commands::agentic_wallet::shared::common::amount::minimal_to_readable(atomic, decimals)
+        .map(|amount| format!("{amount} {symbol} ({atomic})"))
+        .unwrap_or_else(|_| format!("{atomic} base units of {symbol}"))
+}
+
+fn display_subscription_amount(atomic: &str, decimals: Option<u32>, symbol: &str) -> String {
+    decimals
+        .map(|decimals| readable_subscription_amount(atomic, decimals, symbol))
+        .unwrap_or_else(|| format!("{atomic} base units of {symbol} (token decimals unknown)"))
+}
+
+fn period_confirming(
+    st: &PaymentState,
+    accepts_index: usize,
+    terms: &crate::payment::subscription::types::SubscriptionConfirmation,
+    decimals: Option<u32>,
+    symbol: &str,
+) -> crate::output::CliConfirming {
+    let amount = |atomic: &str| display_subscription_amount(atomic, decimals, symbol);
+    let period = if terms.period_mode == 1 {
+        "calendar month".to_string()
+    } else {
+        format!("{} seconds", terms.period_sec)
+    };
+    let start = if terms.start_at == 0 {
+        "immediately".to_string()
+    } else {
+        format!("at Unix time {}", terms.start_at)
+    };
+    let remaining = terms
+        .max_periods
+        .saturating_sub(terms.initial_charge_periods);
+    let message = format!(
+        "Subscription confirmation: network {}; token {}; initial charge {} covering {} period(s); then {} every {} for {} remaining period(s), maximum {} period(s); starts {}; new commitment {}; existing reserved amount {}; final cumulative Permit2 authorization {}; recipient {}; facilitator {}; subscription contract {}; Permit2 contract {}; plan {} (tier {}).",
+        terms.network,
+        terms.token,
+        amount(&terms.initial_charge_amount),
+        terms.initial_charge_periods,
+        amount(&terms.amount_per_period),
+        period,
+        remaining,
+        terms.max_periods,
+        start,
+        amount(&terms.new_commitment),
+        amount(&terms.reserved_amount),
+        amount(&terms.permit_cap),
+        terms.merchant,
+        terms.facilitator,
+        terms.subscription_contract,
+        terms.permit2_contract,
+        terms.plan_id,
+        terms.plan_tier,
+    );
+    let next = format!(
+        "onchainos payment pay --payment-id {} --selected-index {} --expected-cap {} --yes",
+        st.payment_id, accepts_index, terms.permit_cap
+    );
+    crate::output::CliConfirming {
+        message,
+        next,
+        scene: Some("x402_period_subscription".to_string()),
+    }
+}
+
+struct PreparedPeriodConfirmation {
+    terms: crate::payment::subscription::types::SubscriptionConfirmation,
+    payer: String,
+    decimals: Option<u32>,
+    symbol: String,
+}
+
+async fn prepare_period_confirmation(accepted: &Value) -> Result<PreparedPeriodConfirmation> {
+    let (chain_index, _chain_id, payer) = resolve_chain_and_payer(accepted, None).await?;
+    let terms = crate::payment::subscription::sign::prepare_subscription_confirmation(
+        &chain_index,
+        &payer,
+        accepted,
+    )
+    .await?;
+    let (decimals, symbol) = super::quote::resolve_token_display(accepted).await;
+    Ok(PreparedPeriodConfirmation {
+        terms,
+        payer,
+        decimals,
+        symbol,
+    })
+}
+
+fn confirmed_period_business_params(
+    confirmation: Option<&state::PeriodConfirmationState>,
+    accepts_index: usize,
+    payer: &str,
+    expected_cap: &str,
+    terms: &crate::payment::subscription::types::SubscriptionConfirmation,
+    supplied_params: &[(String, String)],
+) -> Result<Vec<(String, String)>> {
+    let confirmation = confirmation.ok_or_else(|| {
+        anyhow!(
+            "period_confirmation_required: show and confirm the complete subscription terms before signing"
+        )
+    })?;
+    if confirmation.accepts_index != accepts_index {
+        bail!("period_confirmation_changed: selected period offer changed after confirmation");
+    }
+    if !confirmation.payer.eq_ignore_ascii_case(payer) {
+        bail!("period_confirmation_changed: payer changed after confirmation");
+    }
+    if confirmation.expected_cap.as_str() != expected_cap {
+        bail!(
+            "period_confirmation_changed: expected cap does not match the displayed confirmation"
+        );
+    }
+    if &confirmation.terms != terms {
+        bail!("period_confirmation_changed: subscription terms changed after confirmation");
+    }
+    if !supplied_params.is_empty() && supplied_params != confirmation.business_params.as_slice() {
+        bail!("period_confirmation_changed: business parameters changed after confirmation");
+    }
+    Ok(confirmation.business_params.clone())
+}
+
+fn needs_period_preview(
+    yes: bool,
+    expected_cap: Option<&str>,
+    confirmation: Option<&state::PeriodConfirmationState>,
+) -> bool {
+    !yes || expected_cap.is_none() || confirmation.is_none()
+}
+
+fn reject_generic_period_change(accepted: &Value) -> Result<()> {
+    let is_period = accepted
+        .get("scheme")
+        .and_then(Value::as_str)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("period"));
+    let has_change_from = accepted
+        .get("extra")
+        .and_then(Value::as_object)
+        .is_some_and(|extra| extra.contains_key("changeFrom"));
+
+    if is_period && has_change_from {
+        bail!(
+            "period_change_requires_dedicated_flow: generic payment pay cannot sign a period change offer; run payment subscription preview, confirm the complete change terms, then run payment subscription change"
+        );
+    }
+    Ok(())
+}
+
 /// MCP / handler entry point for two-phase pay. Returns the `PayResult` `data`
 /// value. When `yes` is false, returns `Err(CliConfirming)` so both the CLI
 /// (exit 2) and MCP (`{confirming,...}`) render the gate identically.
@@ -1556,12 +1825,13 @@ pub async fn fetch_pay(
     selected_index: Option<usize>,
     param: &[String],
     yes: bool,
+    expected_cap: Option<&str>,
 ) -> Result<Value> {
     let owner = state::current_owner_id().unwrap_or_default();
     if super::a2mcp::inspect_payment_source(payment_id)?
         == super::a2mcp::A2mcpPaymentSource::OkxAiA2mcp
     {
-        if selected_index.is_some() || !param.is_empty() {
+        if selected_index.is_some() || !param.is_empty() || expected_cap.is_some() {
             bail!(
                 "{}: A2MCP payment intent does not accept pay-time overrides",
                 super::a2mcp::ERR_OVERRIDES_FORBIDDEN
@@ -1577,7 +1847,7 @@ pub async fn fetch_pay(
         }
         return pay_a2mcp_intent(payment_id, &owner).await;
     }
-    let st = state::read(payment_id, &owner, now_unix())?;
+    let mut st = state::read(payment_id, &owner, now_unix())?;
 
     // Validate --selected-index against the persisted accepts.
     if let Some(i) = selected_index {
@@ -1593,15 +1863,76 @@ pub async fn fetch_pay(
             );
         }
     }
-    let biz_params = parse_kv(param)?;
+    let supplied_biz_params = parse_kv(param)?;
+
+    let (accepts_index, accepted) = selected_accept_for_signing(&st, selected_index)?;
+    let accepted = accepted.clone();
+    let is_period = accepted
+        .get("scheme")
+        .and_then(Value::as_str)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("period"));
+
+    let (expected_subscription_cap, biz_params, signing_selected_index, confirmed_payer) =
+        if is_period {
+            reject_generic_period_change(&accepted)?;
+            if needs_period_preview(yes, expected_cap, st.period_confirmation.as_ref()) {
+                let preview = prepare_period_confirmation(&accepted).await?;
+                st.period_confirmation = Some(state::PeriodConfirmationState {
+                    accepts_index,
+                    payer: preview.payer,
+                    expected_cap: preview.terms.permit_cap.clone(),
+                    business_params: supplied_biz_params,
+                    terms: preview.terms.clone(),
+                });
+                st.write()?;
+                return Err(period_confirming(
+                    &st,
+                    accepts_index,
+                    &preview.terms,
+                    preview.decimals,
+                    &preview.symbol,
+                )
+                .into());
+            }
+            let expected_cap = expected_cap
+                .ok_or_else(|| anyhow!("period_confirmation_required: expected cap is missing"))?;
+            let current = prepare_period_confirmation(&accepted).await?;
+            let biz_params = confirmed_period_business_params(
+                st.period_confirmation.as_ref(),
+                accepts_index,
+                &current.payer,
+                expected_cap,
+                &current.terms,
+                &supplied_biz_params,
+            )?;
+            (
+                Some(expected_cap),
+                biz_params,
+                Some(accepts_index),
+                Some(current.payer),
+            )
+        } else {
+            if expected_cap.is_some() {
+                bail!("invalid_input: --expected-cap is only valid for period subscriptions");
+            }
+            (None, supplied_biz_params, selected_index, None)
+        };
 
     // Confirming gate — a paymentId proves a quote occurred, not that the human
-    // approved the spend. STOP here unless --yes/--force. No signing/network yet.
+    // approved the spend. STOP here unless --yes/--force. No signing or merchant
+    // replay has happened; the period preview above may perform read-only checks.
     if !yes {
         return Err(pay_confirming(&st, selected_index).into());
     }
 
-    let data = pay_from_state(&st, selected_index, &biz_params).await?;
+    let data = pay_from_state(
+        &st,
+        signing_selected_index,
+        &biz_params,
+        expected_subscription_cap,
+        confirmed_payer.as_deref(),
+    )
+    .await?;
     Ok(data)
 }
 
@@ -1978,6 +2309,8 @@ async fn pay_from_state(
     st: &PaymentState,
     selected_index: Option<usize>,
     biz_params: &[(String, String)],
+    expected_subscription_cap: Option<&str>,
+    confirmed_payer: Option<&str>,
 ) -> Result<Value> {
     // Narrow accepts to the user's choice (or let the signer auto-select).
     let accepts_for_sign = match selected_index {
@@ -1985,7 +2318,18 @@ async fn pay_from_state(
         None => Value::Array(st.raw_accepts.clone()),
     };
 
-    let (proof, entry) = sign_payment_with_preference(&accepts_for_sign, None, None, None).await?;
+    let SignedPayment {
+        proof,
+        entry,
+        period_subscription,
+    } = sign_payment_with_subscription_context(
+        &accepts_for_sign,
+        confirmed_payer,
+        None,
+        None,
+        expected_subscription_cap,
+    )
+    .await?;
     let scheme = entry
         .get("scheme")
         .and_then(|v| v.as_str())
@@ -2005,26 +2349,41 @@ async fn pay_from_state(
     // Replay branch: an MCP-transport quote (`mcp_tool` set) re-handshakes and
     // replays the SAME signed `tools/call`; a REST quote replays the merchant
     // HTTP request, honoring the persisted paid-call method + carrier plan.
-    let (status, tx_hash, result, error, decoded_receipt) = match st.mcp_tool.as_deref() {
-        Some(tool) => replay_mcp(st, tool, header_name, &header_value, biz_params).await,
-        None => {
-            replay_merchant(
-                &st.endpoint_url,
-                &st.method,
-                &st.param_plan,
-                header_name,
-                &header_value,
-                biz_params,
-                &proof,
-                &entry,
-            )
-            .await
-        }
-    };
+    let (mut status, tx_hash, result, mut error, decoded_receipt) =
+        match st.mcp_tool.as_deref() {
+            Some(tool) => {
+                replay_mcp(
+                    st,
+                    tool,
+                    header_name,
+                    &header_value,
+                    biz_params,
+                    period_subscription.is_some(),
+                )
+                .await
+            }
+            None => {
+                replay_merchant(
+                    &st.endpoint_url,
+                    &st.method,
+                    &st.param_plan,
+                    header_name,
+                    &header_value,
+                    biz_params,
+                    &proof,
+                    &entry,
+                )
+                .await
+            }
+        };
 
-    if status == "success" {
-        state::cleanup(&st.payment_id);
-    }
+    let subscription_recovery = finalize_generic_period_subscription(
+        &mut status,
+        &mut error,
+        generic_period_cache_url(st.resource.as_ref(), &st.endpoint_url),
+        period_subscription.as_ref(),
+    );
+    cleanup_payment_state_after_outcome(&st.payment_id, &status);
 
     let ok = status == "success";
     let out = PayResult {
@@ -2037,7 +2396,75 @@ async fn pay_from_state(
         error,
         decoded_receipt,
     };
-    serde_json::to_value(out).map_err(Into::into)
+    let mut value = serde_json::to_value(out)?;
+    if let Some(recovery) = subscription_recovery {
+        value["subscriptionRecovery"] = recovery;
+    }
+    Ok(value)
+}
+
+fn generic_period_cache_url<'a>(resource: Option<&'a Value>, endpoint_url: &'a str) -> &'a str {
+    resource
+        .and_then(|value| value.get("url"))
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+        .unwrap_or(endpoint_url)
+}
+
+fn persist_generic_period_subscription(
+    resource_url: &str,
+    signed: &crate::payment::subscription::sign::SignedSubscription,
+) -> Result<()> {
+    use crate::payment::subscription::cache::{host_of, SubscriptionCache};
+    use crate::payment::subscription::types::SubscriptionCacheEntry;
+
+    let mut cache = SubscriptionCache::load();
+    cache.put(SubscriptionCacheEntry {
+        sub_id: signed.sub_id.clone(),
+        resource_host: host_of(resource_url),
+        merchant: signed.payload.terms.merchant.clone(),
+        plan_id: signed.plan_id.clone(),
+        plan_tier: signed.payload.terms.plan_tier,
+        max_periods: signed.payload.terms.max_periods,
+        state: "active".to_string(),
+        changed_to_sub_id: None,
+        protocol: "x402".to_string(),
+    });
+    cache.save().context("persist x402 period subscription cache")
+}
+
+fn finalize_generic_period_subscription(
+    status: &mut String,
+    error: &mut Option<String>,
+    resource_url: &str,
+    signed: Option<&crate::payment::subscription::sign::SignedSubscription>,
+) -> Option<Value> {
+    if status != "success" {
+        return None;
+    }
+    let Some(signed) = signed else {
+        return None;
+    };
+    let Err(cache_error) = persist_generic_period_subscription(resource_url, signed) else {
+        return None;
+    };
+
+    *status = "recovery_required".to_string();
+    *error = Some(format!(
+        "subscription_cache_persist_failed: merchant accepted the subscription, but the local cache was not saved: {cache_error:#}. Do not run payment pay again; use subscriptionRecovery.subId with payment subscription access."
+    ));
+    Some(json!({
+        "action": "subscription_access_with_sub_id",
+        "subId": signed.sub_id.clone(),
+        "resourceHost": crate::payment::subscription::cache::host_of(resource_url),
+        "retryPayment": false,
+    }))
+}
+
+fn cleanup_payment_state_after_outcome(payment_id: &str, status: &str) {
+    if status == "success" {
+        state::cleanup(payment_id);
+    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -2155,7 +2582,13 @@ fn map_replay_parts(
         ("success".into(), tx_hash, result, None, decoded_receipt)
     } else if status_code == 402 {
         if let Some(error) = explicit_payment_failure(&result) {
-            ("failed".into(), tx_hash, result, Some(error), decoded_receipt)
+            (
+                "failed".into(),
+                tx_hash,
+                result,
+                Some(error),
+                decoded_receipt,
+            )
         } else {
             (
                 "pending".into(),
@@ -2319,6 +2752,7 @@ async fn replay_mcp(
     header_name: &str,
     payment_signature: &str,
     biz_params: &[(String, String)],
+    is_x402_period: bool,
 ) -> (String, Option<String>, Value, Option<String>, Option<Value>) {
     use crate::mcp_client::{McpClient, McpReplay};
 
@@ -2382,7 +2816,17 @@ async fn replay_mcp(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
 
-    if (200..300).contains(&status_code) {
+    let period_tool_failed = x402_period_mcp_tool_failed(is_x402_period, &result);
+
+    if (200..300).contains(&status_code) && period_tool_failed {
+        (
+            "failed".into(),
+            tx_hash,
+            result,
+            Some("mcp_tool_failed: signed period tool call returned an error".into()),
+            decoded_receipt,
+        )
+    } else if (200..300).contains(&status_code) {
         ("success".into(), tx_hash, result, None, decoded_receipt)
     } else if status_code == 402 {
         // Facilitator still settling — non-terminal; keep the state.
@@ -2402,6 +2846,12 @@ async fn replay_mcp(
             decoded_receipt,
         )
     }
+}
+
+fn x402_period_mcp_tool_failed(is_x402_period: bool, result: &Value) -> bool {
+    is_x402_period
+        && (result.get("isError").and_then(Value::as_bool) == Some(true)
+            || (result.get("jsonrpc").is_some() && result.get("error").is_some()))
 }
 
 /// Build the arguments for the signed MCP replay: the persisted (quote-time,
@@ -2612,6 +3062,298 @@ pub async fn fetch_session(params: SessionParams) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::await_holding_lock)] // TEST_ENV_MUTEX serializes process-wide env vars across async tests
+
+    fn signed_period_fixture() -> crate::payment::subscription::sign::SignedSubscription {
+        use crate::payment::subscription::types::{
+            PermitDetailsWire, PermitSingleWire, SubscriptionPayload, SubscriptionTermsWire,
+        };
+
+        crate::payment::subscription::sign::SignedSubscription {
+            payload: SubscriptionPayload {
+                terms: SubscriptionTermsWire {
+                    payer: "0xpayer".into(),
+                    merchant: "0xmerchant".into(),
+                    facilitator: "0xfacilitator".into(),
+                    token: "0xtoken".into(),
+                    amount_per_period: "5000000".into(),
+                    period_sec: 2_592_000,
+                    max_periods: 12,
+                    start_at: 0,
+                    initial_charge_periods: 1,
+                    initial_charge_amount: "5000000".into(),
+                    terms_deadline: 1_750_000_000,
+                    permit_hash: "0xpermit-hash".into(),
+                    salt: "0xsalt".into(),
+                    plan_id: "pro-monthly".into(),
+                    plan_tier: 2,
+                    change_from_sub_id: "0x00".into(),
+                    change_effective_at: 0,
+                    period_mode: 0,
+                },
+                terms_signature: "0xterms-signature".into(),
+                permit: PermitSingleWire {
+                    details: PermitDetailsWire {
+                        token: "0xtoken".into(),
+                        amount: "60000000".into(),
+                        expiration: 1_782_000_000,
+                        nonce: 7,
+                    },
+                    spender: "0xsubscription".into(),
+                    sig_deadline: "1750000000".into(),
+                },
+                permit_signature: "0xpermit-signature".into(),
+            },
+            sub_id: "0xgeneric-period-sub".into(),
+            chain_index: "196".into(),
+            plan_id: "pro-monthly".into(),
+        }
+    }
+
+    #[test]
+    fn generic_period_cache_commits_only_after_success() {
+        use crate::payment::subscription::cache::SubscriptionCache;
+
+        struct HomeGuard(Option<std::ffi::OsString>);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("ONCHAINOS_HOME", value),
+                    None => std::env::remove_var("ONCHAINOS_HOME"),
+                }
+            }
+        }
+
+        let _lock = crate::home::TEST_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("ONCHAINOS_HOME");
+        let _home_guard = HomeGuard(previous);
+        std::env::set_var("ONCHAINOS_HOME", root.path());
+
+        let signed = signed_period_fixture();
+        let endpoint_url = "https://mcp.example/tools/call";
+        let resource_url = "https://merchant.example/subscribed/resource";
+        let resource = serde_json::json!({ "url": resource_url });
+        let cache_url = super::generic_period_cache_url(Some(&resource), endpoint_url);
+        assert_eq!(cache_url, resource_url);
+        assert_eq!(
+            super::generic_period_cache_url(Some(&serde_json::json!({})), endpoint_url),
+            endpoint_url
+        );
+        assert_eq!(super::generic_period_cache_url(None, endpoint_url), endpoint_url);
+
+        let mut pending = "pending".to_string();
+        let mut pending_error = None;
+        assert!(super::finalize_generic_period_subscription(
+            &mut pending,
+            &mut pending_error,
+            cache_url,
+            Some(&signed),
+        )
+        .is_none());
+        let mut failed = "failed".to_string();
+        let mut failed_error = Some("merchant failed".to_string());
+        assert!(super::finalize_generic_period_subscription(
+            &mut failed,
+            &mut failed_error,
+            cache_url,
+            Some(&signed),
+        )
+        .is_none());
+        let mut exact_success = "success".to_string();
+        let mut exact_error = None;
+        assert!(super::finalize_generic_period_subscription(
+            &mut exact_success,
+            &mut exact_error,
+            cache_url,
+            None,
+        )
+        .is_none());
+        assert!(SubscriptionCache::load()
+            .resolve("x402", resource_url)
+            .is_none());
+
+        let mut period_success = "success".to_string();
+        let mut period_error = None;
+        assert!(super::finalize_generic_period_subscription(
+            &mut period_success,
+            &mut period_error,
+            cache_url,
+            Some(&signed),
+        )
+        .is_none());
+        assert_eq!(period_success, "success");
+        assert!(period_error.is_none());
+        let cache = SubscriptionCache::load();
+        let entry = cache.resolve("x402", resource_url).unwrap();
+        assert_eq!(entry.sub_id, signed.sub_id);
+        assert_eq!(entry.plan_id, signed.plan_id);
+        assert_eq!(entry.state, "active");
+        assert!(cache.resolve("x402", endpoint_url).is_none());
+        assert!(cache.resolve("app/1", resource_url).is_none());
+    }
+
+    #[test]
+    fn generic_period_cache_failure_requires_recovery_without_retry() {
+        struct HomeGuard(Option<std::ffi::OsString>);
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var("ONCHAINOS_HOME", value),
+                    None => std::env::remove_var("ONCHAINOS_HOME"),
+                }
+            }
+        }
+
+        let _lock = crate::home::TEST_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let root = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("ONCHAINOS_HOME");
+        let _home_guard = HomeGuard(previous);
+        std::env::set_var("ONCHAINOS_HOME", root.path());
+
+        let payment_id = "generic-period-cache-recovery";
+        let payment_state_path = super::state::state_path(payment_id).unwrap();
+        std::fs::write(&payment_state_path, b"recoverable payment state").unwrap();
+        std::fs::create_dir(root.path().join("subscriptions.json.tmp")).unwrap();
+
+        let signed = signed_period_fixture();
+        let mut status = "success".to_string();
+        let mut error = None;
+        let recovery = super::finalize_generic_period_subscription(
+            &mut status,
+            &mut error,
+            "https://merchant.example/subscribed/resource",
+            Some(&signed),
+        )
+        .expect("cache failure must return recovery data");
+
+        assert_eq!(status, "recovery_required");
+        assert!(error
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("subscription_cache_persist_failed:"));
+        assert_eq!(recovery["action"], "subscription_access_with_sub_id");
+        assert_eq!(recovery["subId"], signed.sub_id);
+        assert_eq!(recovery["resourceHost"], "merchant.example");
+        assert_eq!(recovery["retryPayment"], false);
+
+        super::cleanup_payment_state_after_outcome(payment_id, &status);
+        assert!(payment_state_path.exists());
+
+        let successful_payment_id = "successful-payment-cleanup";
+        let successful_state_path = super::state::state_path(successful_payment_id).unwrap();
+        std::fs::write(&successful_state_path, b"completed payment state").unwrap();
+        super::cleanup_payment_state_after_outcome(successful_payment_id, "success");
+        assert!(!successful_state_path.exists());
+    }
+
+    #[test]
+    fn generic_period_change_requires_dedicated_flow() {
+        let period_subscribe = serde_json::json!({
+            "scheme": "period",
+            "extra": { "name": "permit2_subscription" }
+        });
+        assert!(super::reject_generic_period_change(&period_subscribe).is_ok());
+
+        let period_change = serde_json::json!({
+            "scheme": "period",
+            "extra": {
+                "name": "permit2_subscription",
+                "changeFrom": { "fromSubId": "sub-1", "direction": "upgrade" }
+            }
+        });
+        let error = super::reject_generic_period_change(&period_change).unwrap_err();
+        assert!(error
+            .to_string()
+            .starts_with("period_change_requires_dedicated_flow:"));
+
+        let exact_with_change_metadata = serde_json::json!({
+            "scheme": "exact",
+            "extra": { "changeFrom": {} }
+        });
+        assert!(super::reject_generic_period_change(&exact_with_change_metadata).is_ok());
+    }
+
+    #[tokio::test]
+    async fn fetch_pay_rejects_period_change_before_preview_or_signing() {
+        struct HomeGuard {
+            previous: Option<std::ffi::OsString>,
+            dir: std::path::PathBuf,
+        }
+        impl Drop for HomeGuard {
+            fn drop(&mut self) {
+                match &self.previous {
+                    Some(value) => std::env::set_var("ONCHAINOS_HOME", value),
+                    None => std::env::remove_var("ONCHAINOS_HOME"),
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+
+        let _lock = crate::home::TEST_ENV_MUTEX
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test_tmp")
+            .join("fetch_pay_rejects_period_change");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let previous = std::env::var_os("ONCHAINOS_HOME");
+        std::env::set_var("ONCHAINOS_HOME", &dir);
+        let _home_guard = HomeGuard {
+            previous,
+            dir: dir.clone(),
+        };
+
+        let change_offer = serde_json::json!({
+            "scheme": "period",
+            "network": "eip155:196",
+            "extra": {
+                "name": "permit2_subscription",
+                "changeFrom": { "fromSubId": "sub-1", "direction": "upgrade" }
+            }
+        });
+        let state = super::state::PaymentState {
+            payment_id: "pid-period-change".into(),
+            owner_wallet: String::new(),
+            created_at: 1,
+            expires_at: 9_999_999_999,
+            accepts: vec![],
+            decoded_challenge: super::state::DecodedChallenge {
+                amount: String::new(),
+                amount_human: String::new(),
+                decimals: 0,
+                recipient: String::new(),
+                expires: 0,
+                supported: true,
+                unsupported_reason: None,
+            },
+            candidates: vec![],
+            known_params: serde_json::Map::new(),
+            merchant_body: String::new(),
+            endpoint_url: "http://127.0.0.1:1/must-not-be-called".into(),
+            raw_accepts: vec![change_offer],
+            resource: None,
+            method: super::state::default_http_method(),
+            param_plan: vec![],
+            mcp_tool: None,
+            period_confirmation: None,
+        };
+        state.write().unwrap();
+
+        let error = super::fetch_pay("pid-period-change", Some(0), &[], false, None)
+            .await
+            .unwrap_err();
+
+        assert!(error
+            .to_string()
+            .starts_with("period_change_requires_dedicated_flow:"));
+    }
+
     #[test]
     fn exact_permit2_shortage_is_typed_before_signing() {
         let error = super::require_permit2_allowance(
@@ -2647,9 +3389,18 @@ mod tests {
             assert_eq!(outcome.2, result);
             assert!(outcome.3.unwrap().contains("mcp_tool_failed"));
         }
-        assert_eq!(super::map_a2mcp_mcp_replay(200, None, serde_json::json!({"content":[]})).0, "success");
-        assert_eq!(super::map_a2mcp_mcp_replay(402, None, serde_json::json!({})).0, "pending");
-        assert_eq!(super::map_a2mcp_mcp_replay(500, None, serde_json::json!({})).0, "failed");
+        assert_eq!(
+            super::map_a2mcp_mcp_replay(200, None, serde_json::json!({"content":[]})).0,
+            "success"
+        );
+        assert_eq!(
+            super::map_a2mcp_mcp_replay(402, None, serde_json::json!({})).0,
+            "pending"
+        );
+        assert_eq!(
+            super::map_a2mcp_mcp_replay(500, None, serde_json::json!({})).0,
+            "failed"
+        );
     }
 
     use super::*;
@@ -2886,6 +3637,7 @@ mod tests {
             method: state::default_http_method(),
             param_plan: vec![],
             mcp_tool: None,
+            period_confirmation: None,
         };
 
         // selecting accepts index 0 → signer uses the exact/10000 entry, so the
@@ -2921,6 +3673,124 @@ mod tests {
         let cn = pay_confirming(&st, None);
         assert!(cn.message.contains("aggr_deferred"), "got: {}", cn.message);
         assert!(!cn.next.contains("--selected-index"));
+
+        let period = crate::payment::subscription::types::SubscriptionConfirmation {
+            network: "eip155:8453".into(),
+            token: "0xToken".into(),
+            merchant: "0xMerchant".into(),
+            facilitator: "0xFacilitator".into(),
+            amount_per_period: "10000000".into(),
+            period_sec: 2_592_000,
+            period_mode: 0,
+            max_periods: 12,
+            start_at: 0,
+            initial_charge_periods: 1,
+            initial_charge_amount: "50000000".into(),
+            plan_id: "pro".into(),
+            plan_tier: 2,
+            new_commitment: "160000000".into(),
+            reserved_amount: "20000000".into(),
+            permit_cap: "180000000".into(),
+            subscription_contract: "0xSubscription".into(),
+            permit2_contract: "0xPermit2".into(),
+        };
+        let confirmation = period_confirming(&st, 0, &period, Some(6), "USDC");
+        assert_eq!(
+            confirmation.scene.as_deref(),
+            Some("x402_period_subscription")
+        );
+        assert!(!confirmation.message.contains("merchant quote"));
+        assert!(!confirmation.message.contains("0.01 USDC (10000)"));
+        assert!(confirmation
+            .message
+            .contains("new commitment 160 USDC (160000000)"));
+        assert!(confirmation
+            .message
+            .contains("final cumulative Permit2 authorization 180 USDC (180000000)"));
+        assert!(confirmation.message.contains("recipient 0xMerchant"));
+        assert!(confirmation
+            .next
+            .contains("--selected-index 0 --expected-cap 180000000 --yes"));
+
+        let unknown_decimals = period_confirming(&st, 0, &period, None, "0xToken");
+        assert!(unknown_decimals
+            .message
+            .contains("50000000 base units of 0xToken (token decimals unknown)"));
+        assert!(!unknown_decimals.message.contains("50 0xToken"));
+
+        let saved = state::PeriodConfirmationState {
+            accepts_index: 0,
+            payer: "0xPayer".into(),
+            expected_cap: "180000000".into(),
+            business_params: vec![("orderId".into(), "订单=1".into())],
+            terms: period.clone(),
+        };
+        assert!(needs_period_preview(true, Some("180000000"), None));
+        assert!(!needs_period_preview(true, Some("180000000"), Some(&saved)));
+        assert_eq!(
+            confirmed_period_business_params(
+                Some(&saved),
+                0,
+                "0xpayer",
+                "180000000",
+                &period,
+                &[],
+            )
+            .unwrap(),
+            saved.business_params
+        );
+        assert!(confirmed_period_business_params(
+            Some(&saved),
+            1,
+            "0xPayer",
+            "180000000",
+            &period,
+            &[],
+        )
+        .is_err());
+        assert!(confirmed_period_business_params(
+            Some(&saved),
+            0,
+            "0xOther",
+            "180000000",
+            &period,
+            &[],
+        )
+        .is_err());
+        assert!(confirmed_period_business_params(
+            Some(&saved),
+            0,
+            "0xPayer",
+            "180000001",
+            &period,
+            &[],
+        )
+        .is_err());
+        assert!(confirmed_period_business_params(
+            Some(&saved),
+            0,
+            "0xPayer",
+            "180000000",
+            &period,
+            &[("orderId".into(), "changed".into())],
+        )
+        .is_err());
+        let mut changed_terms = period.clone();
+        changed_terms.period_sec += 1;
+        assert!(confirmed_period_business_params(
+            Some(&saved),
+            0,
+            "0xPayer",
+            "180000000",
+            &changed_terms,
+            &[],
+        )
+        .is_err());
+        assert!(require_confirmed_period_cap(None).is_err());
+        assert_eq!(
+            require_confirmed_period_cap(Some("180000000")).unwrap(),
+            "180000000"
+        );
     }
 
     // ── session decision math ──────────────────────────────────────────
@@ -4017,6 +4887,35 @@ mod tests {
         assert_eq!(params.max_timeout_seconds, 300);
     }
 
+    #[test]
+    fn prepare_signing_entry_does_not_read_period_accepts_amount() {
+        let without_amount = json!({
+            "scheme": "period",
+            "network": "eip155:196",
+            "payTo": "0x1111111111111111111111111111111111111111",
+            "asset": "0x2222222222222222222222222222222222222222",
+            "extra": {"subscription": {"amountPerPeriod": "100"}}
+        });
+        let prepared = prepare_signing_entry(&without_amount, None, None).unwrap();
+        assert!(matches!(prepared, PreparedSigningEntry::Period { .. }));
+
+        let mut malformed_amount = without_amount;
+        malformed_amount["amount"] = json!({"unexpected": ["not", "a", "price"]});
+        let prepared = prepare_signing_entry(&malformed_amount, None, None).unwrap();
+        assert!(matches!(prepared, PreparedSigningEntry::Period { .. }));
+
+        let exact_without_amount = json!({
+            "scheme": "exact",
+            "network": "eip155:196",
+            "payTo": "0x1111111111111111111111111111111111111111",
+            "asset": "0x2222222222222222222222222222222222222222"
+        });
+        let error = prepare_signing_entry(&exact_without_amount, None, None).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("missing 'amount' or 'maxAmountRequired'"));
+    }
+
     // ── replay_merchant status mapping (mock merchant, hermetic) ──────────
     //
     // The full `payment pay` command cannot run hermetically: the sign step
@@ -4323,6 +5222,7 @@ mod tests {
             method: state::default_http_method(),
             param_plan: vec![],
             mcp_tool: Some("premium_tool".into()),
+            period_confirmation: None,
         }
     }
 
@@ -4340,12 +5240,58 @@ mod tests {
             "PAYMENT-SIGNATURE",
             "dummy-signature",
             &[],
+            false,
         )
         .await;
         let _ = handle.join();
         assert_eq!(status, "success", "200 must map to success");
         assert!(error.is_none(), "success must carry no error: {error:?}");
         assert_eq!(result["content"].as_str(), Some("paid-ok"));
+    }
+
+    #[tokio::test]
+    async fn replay_mcp_rejects_period_tool_error_without_changing_non_period_behavior() {
+        let json_rpc_error = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "error": { "code": -32000, "message": "subscription rejected" }
+        });
+        assert!(super::x402_period_mcp_tool_failed(true, &json_rpc_error));
+        assert!(!super::x402_period_mcp_tool_failed(false, &json_rpc_error));
+
+        let error_body = r#"{"jsonrpc":"2.0","id":4,"result":{"isError":true,"content":"not created"}}"#;
+        let (period_url, period_handle) = spawn_mock_mcp_server("200 OK", error_body, None);
+        let period_state = mcp_replay_state(&period_url);
+        let (period_status, _tx, _result, period_error, _receipt) = replay_mcp(
+            &period_state,
+            "premium_tool",
+            "PAYMENT-SIGNATURE",
+            "dummy-signature",
+            &[],
+            true,
+        )
+        .await;
+        let _ = period_handle.join();
+        assert_eq!(period_status, "failed");
+        assert!(period_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("signed period tool call returned an error"));
+
+        let (exact_url, exact_handle) = spawn_mock_mcp_server("200 OK", error_body, None);
+        let exact_state = mcp_replay_state(&exact_url);
+        let (exact_status, _tx, _result, exact_error, _receipt) = replay_mcp(
+            &exact_state,
+            "premium_tool",
+            "PAYMENT-SIGNATURE",
+            "dummy-signature",
+            &[],
+            false,
+        )
+        .await;
+        let _ = exact_handle.join();
+        assert_eq!(exact_status, "success");
+        assert!(exact_error.is_none());
     }
 
     #[tokio::test]
@@ -4359,6 +5305,7 @@ mod tests {
             "PAYMENT-SIGNATURE",
             "dummy-signature",
             &[],
+            false,
         )
         .await;
         let _ = handle.join();
@@ -4386,6 +5333,7 @@ mod tests {
             "PAYMENT-SIGNATURE",
             "dummy-signature",
             &[],
+            false,
         )
         .await;
         let _ = handle.join();
