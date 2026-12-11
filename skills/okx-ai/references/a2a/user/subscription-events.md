@@ -9,7 +9,7 @@ decision card or state transition.
 | Event | Required behavior |
 |---|---|
 | `sub_open` | Require Created state, establish/restore the session and pending attachments through the CLI playbook, notify that ASP acceptance is pending, then stop. |
-| `sub_created` | Require Active state, render the returned content including its `Rate job` invitation, notify once, then stop. |
+| `sub_created` | Require Active state, render the returned content including its `Rate job` invitation, and notify once. Resume [pending Dev Kit setup](subscription-manage.md#dev-kit-consumer-follow-up) only if this exact Job has a confirmed Dev Kit Runtime choice in the current conversation. Otherwise stop. |
 | `sub_trial_into_active`, `sub_renew` | Require Active state, render the returned content, notify once, then stop. |
 | `sub_user_reject`, `sub_asp_dispute` | Require fresh ownership and Rejected/Disputed state before notification, ASP evaluation decision, or evidence side effects. |
 | `sub_cancel` | When `trialType=1` and cancellation succeeds, display that the trial was revoked and finish the scoped session. Otherwise display formal-period auto-renew cancellation; the current formal period remains live. |

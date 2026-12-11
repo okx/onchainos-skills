@@ -33,10 +33,14 @@ user-visible reminder, not part of the offline-delivery preference question.
 
 ### Dev Kit Consumer follow-up
 
-After the initial watch handoff, when the user asks to build or run an automatic
-Consumer for this selected subscription, enter [Dev Kit Consumer development](../../devkit/consumer.md)
-with the confirmed Job, Buyer, Provider and Service identifiers. Do not delay the
-initial watch or change the offline-delivery preference flow above.
+Retain a Dev Kit Runtime choice as a pending Consumer setup for this Job.
+Keep the initial watch handoff unchanged. If setup is pending or the user
+explicitly asks for a Consumer, check fresh subscription detail. When Active,
+resume [Consumer development](../../devkit/consumer.md) with the confirmed Job,
+Buyer, Provider, and Service IDs. Do not ask the user to choose the path again.
+If the subscription is not Active yet, say setup is pending. Automatic
+copy-trading is off until the Consumer is running. Do not fall back to Agent
+execution or skip the Consumer start confirmation.
 
 ### Existing subscription Dev Kit choice
 
