@@ -10,11 +10,25 @@ a separate confirmation. One-time tasks never configure automatic copy-trading.
 ## Flow
 ### Copy-trade execution choice
 
-If the Guide asks about automatic copy-trading and the user enables it, ask
-one question in their language unless they already chose a path: “What should
-run your copy trades: OnchainOS Agent or Dev Kit Runtime?” Wait for an
-explicit choice. If the Guide asks whether to enable copy-trading but the
-answer is unclear, clarify it before continuing.
+If the Guide asks about automatic copy-trading and the user enables it, show
+the prompt below in the user's language unless they already chose a path.
+Wait for an explicit choice. If their answer about enabling copy-trading is
+unclear, clarify it before continuing.
+
+> When a trade signal comes in, how would you like to copy the trade?
+>
+> - **Let the Agent copy trades (OnchainOS Agent).** When a signal comes in,
+>   the Agent uses the settings you confirm to decide whether to place an
+>   order. Keep the Agent online while copy-trading is on.
+> - **Copy trades in the background on your computer (Dev Kit Runtime).**
+>   I'll help you set up the program and start it after you confirm. Once it's
+>   running, it can keep copying trades even if you close the Agent, as long
+>   as your computer stays on and online and the program keeps receiving
+>   signals.
+>
+> After you choose, I'll use the service guide to confirm settings with you,
+> such as which account to use and how much to trade each time.
+> [Read the official OKX.AI user guide](https://web3.okx.com/zh-hans/onchainos/dev-docs/okxai/user).
 
 | Confirmed choice | Local mode |
 |---|---|
