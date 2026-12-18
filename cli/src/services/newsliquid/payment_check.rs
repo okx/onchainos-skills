@@ -385,6 +385,64 @@ mod tests {
     }
 
     #[test]
+    fn recipients_must_be_valid_and_match_the_order_before_signing() {
+        for period in [false, true] {
+            for recipient in [Value::Null, json!(""), json!("NewsLiquid"), json!("0x1234")] {
+                let mut input = fixture(period);
+                input["order"]["quote"]["payTo"] = recipient.clone();
+                input["challenge"]["accepts"][0]["payTo"] = recipient;
+                assert!(validate_at(&input, WALLET, "prepare", NOW).is_err());
+            }
+            for missing_from in ["order", "challenge"] {
+                let mut input = fixture(period);
+                let terms = if missing_from == "order" {
+                    &mut input["order"]["quote"]
+                } else {
+                    &mut input["challenge"]["accepts"][0]
+                };
+                terms.as_object_mut().unwrap().remove("payTo");
+                assert!(validate_at(&input, WALLET, "prepare", NOW).is_err());
+            }
+            let mut input = fixture(period);
+            input["challenge"]["accepts"][0]["payTo"] = json!(CONTRACT);
+            let error = validate_at(&input, WALLET, "prepare", NOW).unwrap_err();
+            assert!(error.to_string().contains("payment_quote_mismatch"));
+        }
+    }
+
+    #[test]
+    fn changed_recipient_requires_a_new_approval_for_each_purchase_kind() {
+        for kind in ["one_time", "subscription", "auto_renew"] {
+            let mut input = fixture(kind != "one_time");
+            if kind == "auto_renew" {
+                input["kind"] = json!(kind);
+                input["planServiceEnd"] = json!(NOW + 86400);
+                input["order"]["quote"]["maxPeriods"] = json!(12);
+                input["order"]["quote"]["startAt"] = json!(NOW + 86400);
+                input["order"]["quote"]["autoRenew"] = json!(true);
+                input["order"]["autoRenewTerms"] = json!({"text":"Twelve monthly periods"});
+                let extra = &mut input["challenge"]["accepts"][0]["extra"];
+                extra["maxPeriods"] = json!(12);
+                extra["startAt"] = json!(NOW + 86400);
+                extra["initialCharge"] = json!({"periodCount":0,"totalAmount":"0"});
+            }
+            let approved = validate_at(&input, WALLET, "prepare", NOW).unwrap();
+            assert_eq!(approved["accepted"]["payTo"], MERCHANT);
+            assert_ne!(approved["wallet"], approved["accepted"]["payTo"]);
+            input["approved"] = approved;
+            input["order"]["quote"]["payTo"] = json!(CONTRACT);
+            input["challenge"]["accepts"][0]["payTo"] = json!(CONTRACT);
+            for stage in ["before-sign", "after-sign"] {
+                let error = validate_at(&input, WALLET, stage, NOW).unwrap_err();
+                assert!(error.to_string().contains("payment_terms_changed"));
+            }
+            input["approved"] = validate_at(&input, WALLET, "prepare", NOW).unwrap();
+            assert_eq!(input["approved"]["accepted"]["payTo"], CONTRACT);
+            assert!(validate_at(&input, WALLET, "before-sign", NOW).is_ok());
+        }
+    }
+
+    #[test]
     fn cap_reuses_signer_arithmetic_and_returns_bounded_approval_guidance() {
         let mut input = fixture(true);
         input["allowance"]["reservedAmount"] = json!("1267650600228229401496703205376");

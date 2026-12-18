@@ -172,7 +172,12 @@ Actions:
    Reply `Submit for listing review` to submit it to OKX.AI and earn rewards!
    ```
 
-5. After an Evaluator identity is registered and communication setup is complete, ask whether the user wants to stake now. If yes, hand off to [Evaluator staking](../a2a/evaluator/staking.md); if no, finish registration.
+5. If the user has requested Dev Kit development for a newly registered A2A
+   Service, continue to [Dev Kit ASP development](../devkit/asp.md) with
+   confirmed Agent and Service identifiers. Preserve communication setup and
+   marketplace listing confirmation requirements.
+
+6. After an Evaluator identity is registered and communication setup is complete, ask whether the user wants to stake now. If yes, hand off to [Evaluator staking](../a2a/evaluator/staking.md); if no, finish registration.
 
 Rules:
 
