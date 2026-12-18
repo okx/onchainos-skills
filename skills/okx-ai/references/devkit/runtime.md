@@ -2,7 +2,7 @@
 
 ## Module Description
 
-Use this reference while editing an ASP Service or Buyer Consumer handler.
+Use this reference for ASP Service or Buyer Consumer development and DevKit updates.
 The configured handler owns business logic. Runtime owns routing, lifecycle
 records, and platform delivery.
 
@@ -11,7 +11,7 @@ records, and platform delivery.
 Contents: [Context and adapters](#context-and-adapters),
 [Business code and model use](#business-code-and-model-use),
 [Return values and evidence](#return-values-and-evidence),
-[Trading Plugin](#trading-plugin).
+[Trading Plugin](#trading-plugin), [DevKit updates](#devkit-updates).
 
 ### Context and adapters
 
@@ -113,6 +113,22 @@ or live environment. Check its references for units and order semantics.
 Confirm instrument, minimum size, leverage, and authorized size before
 submitting an order. Use a stable `clientOrderId` and query an uncertain
 order result before another submission.
+
+### DevKit updates
+
+After an ASP Service or Buyer Consumer build passes local checks, automatically
+check for updates. Use the same flow for user requests to check or upgrade DevKit.
+
+1. For a CLI-only upgrade, update the global CLI directly and stop.
+2. [Check for updates](devkit-cli-reference.md#devkit-update) from the project
+   root. For version or release note queries, report the results and stop.
+3. Apply any global CLI update directly. Continue only if a Runtime update is available.
+4. Show all changes from the installed Runtime to `runtime.latestVersion`.
+   Review their impact on project code and expected behavior. Stop if release
+   notes are missing or compatibility is unclear.
+5. Wait for explicit user approval of that version. Install only the approved
+   version in the same project. After success, suggest `devkit restart` only
+   if the project is running.
 
 ## Security
 

@@ -6,7 +6,7 @@ Use [init](#devkit-init) for a project or definition,
 [list](#devkit-list) for local bindings,
 [start](#devkit-start), [stop](#devkit-stop), or
 [restart](#devkit-restart) for the Runtime daemon, and
-[dashboard](#devkit-dashboard) for its URL. See
+[dashboard](#devkit-dashboard) for its URL. See [update](#devkit-update),
 [Command Constraints](#command-constraints) for project selection and Runtime
 settings, and [Troubleshooting](#troubleshooting) for failures.
 
@@ -110,11 +110,23 @@ devkit dashboard
 Prints the reachable Dashboard URL for this project. The Dashboard displays
 project tasks and their current status.
 
+### `devkit update`
+
+#### Syntax
+
+- Check versions and release notes: `devkit update check --json`
+- Update the global CLI: `devkit update cli --json`
+- Update the project Runtime: `devkit update runtime --targetVersion "$targetVersion" --json`
+
+#### Parameters
+
+`--targetVersion` pins the exact version returned by the check as `runtime.latestVersion`.
+
 ## Command Constraints
 
 ### Project selection
 
-All six commands accept `--projectRootDir <path>`. When omitted, they search
+Project commands accept `--projectRootDir <path>`. When omitted, they search
 the terminal's current directory and its parents. From an unrelated directory,
 select the project explicitly; the CLI does not select the last started project.
 The generated project requires Node.js 22.18 or newer; the CLI package requires
