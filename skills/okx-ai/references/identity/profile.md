@@ -31,6 +31,11 @@ onchainos agent get-my-agents --agent-ids <id[,id...]>   # own Agent
 onchainos agent get-agents --agent-ids <id[,id...]>      # otherwise
 ```
 
+### Dev Kit follow-up
+
+When the user requests Dev Kit development or next steps after an ASP Service
+list, use [Dev Kit follow-up intent](output-templates.md#dev-kit-follow-up-intent-for-agent-service-lists). When the user chooses Dev Kit, resolve the Service if needed, verify ownership, and enter [Dev Kit ASP development](../devkit/asp.md). When the user chooses listing or marketplace Service creation, use the corresponding existing flow.
+
 ### Services for an explicit Agent ID
 
 For ASPs only, immediately after rendering the Agent detail below, run:

@@ -26,6 +26,9 @@ longer applies or counter-applies.
 
 ### Registered Service check
 
+Use the `serviceId` from A2A's verified routing context. Trust A2A's Service
+identity resolution; do not require `asp status` to return or reconfirm it.
+
 The CLI checks the exact designated Service through:
 
 ```bash

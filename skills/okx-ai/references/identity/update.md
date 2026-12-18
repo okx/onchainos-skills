@@ -118,6 +118,9 @@ Actions:
 
 1. After confirmation, run `agent update` once with the confirmed identity fields and service deltas.
 2. On success, output `Update saved.`
+3. If the user has requested Dev Kit development for a newly created A2A
+   Service, continue to [Dev Kit ASP development](../devkit/asp.md) with the
+   confirmed Agent and Service IDs. Keep the existing update confirmation.
 
 Rules:
 

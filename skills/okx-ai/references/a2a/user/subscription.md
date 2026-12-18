@@ -97,6 +97,13 @@ choice is an invitation for a later user decision, not permission to execute it
 during the lifecycle query.
 
 
+### Dev Kit follow-up for an existing subscription
+
+When the user explicitly asks for Dev Kit Consumer development for one
+selected Active buyer subscription, follow
+[Existing subscription Dev Kit choice](subscription-manage.md#existing-subscription-dev-kit-choice).
+Keep list and detail queries read-only.
+
 ## Output Rules
 ### List
 

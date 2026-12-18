@@ -25,9 +25,9 @@ Buy a single month or quota package, inspect/recover its original order, or inde
 3. Validate the native order/challenge through `payment validate` in prepare mode. Retain the complete unsigned approval snapshot. Use its checked terms and cap in the confirmation template; obtain consent before signing.
 4. Re-read the same original order and check its status/expiry.
 5. Keep the intended wallet. Refresh authoritative allowance for period payments and current plan expiry for renewal.
-6. Validate the fresh native responses against the approved snapshot before signing. Stop on any difference; prepare and confirm the new terms again.
+6. Validate the fresh native responses against the approved snapshot before signing. Stop the old authorization on any difference, including a changed recipient. Prepare the latest valid terms, render the complete confirmation card again and obtain fresh consent.
 7. Capture the signer output in a variable using the root-linked CLI reference. Validate its proof and submit once in the same tool invocation. Never echo the variable.
-8. Read the original order and quota. Report arrival only when `paymentStatus=paid`, `fulfillmentStatus=completed` and the rights are verified. Unknown signing/submission outcomes allow status queries only.
+8. Read the original order and quota after submission. Report arrival only when `paymentStatus=paid`, `fulfillmentStatus=completed` and the rights are verified. Unknown signing/submission outcomes allow status queries only: do not create a replacement order, sign again or resubmit payment while the outcome is unknown.
 9. Resume an interrupted query once and show its actual result before asking about renewal.
 
 #### Payment checks
@@ -48,7 +48,7 @@ Multiple candidates stop before signing. Changed quote, wallet, cap or renewal t
 2. Decline/no answer leaves renewal off. If renewal is already active, show its actual state without asking to open another authorization.
 3. If the user chooses renewal, create a separate order with `kind=auto_renew` and the current `subscription.planId`. The plan must have more than 20 minutes until expiry.
 4. Fetch that original order's payment challenge and apply the payment checks above. Fill the independent-renewal template with quoted `startAt`, 12 one-month periods and zero initial charge; obtain separate consent.
-5. Sign and submit once using the same period-payment steps. Use the success template only after the order is `authorized` and the account renewal is `active`.
+5. Sign and submit once using the same period-payment steps. Read the original renewal order and account status after submission. Use the success template only after the order is `authorized` and the account renewal is `active`. Apply the same status-only rule for unknown outcomes.
 
 #### Renewal cancellation
 
@@ -79,6 +79,10 @@ Use the confirmation templates below with actual values. Payment, future renewal
 
 Stop on mismatched terms, wallet, endpoint or contracts. A transport request does not obtain consent or verify payment terms. Complete the checks above before using the existing signer.
 
+- Use the recipient-specific message only when authoritative evidence clearly identifies a missing, invalid or mismatched `payTo`: "The payment recipient cannot be verified. Payment authorization has stopped."
+- For every other payment-terms validation failure, including an unknown cause, say: "Payment terms validation failed. Authorization has stopped." A `payment_quote_mismatch`, `payment_identity_mismatch` or `payment_validation_failed` error alone does not identify a recipient problem; it may concern another field.
+- For both failure categories, do not show an actionable confirmation card or call the signer. Resolve the failure and validate again before showing a new card. If valid terms have changed since confirmation, follow the complete replacement-card and fresh-consent step above before signing.
+
 ## Output Rules
 
 - Show prices and points as exact decimal strings; use quoted `amount` and `decimals` for on-chain values.
@@ -107,7 +111,8 @@ Use the templates below.
 
 - Keep their structure, label meanings, field order and closing consent wording.
 - Fill actual values and translate only the prose.
-- Omit recipient addresses, order IDs, raw quote/typed-data fields and technical contract labels from routine confirmation.
+- Show the full recipient address from the prepare snapshot's validated `accepted.payTo`, which matches the order quote. Keep it separate from the payment wallet. Do not use a catalog address or a service name as a substitute.
+- Omit order IDs, raw quote/typed-data fields and technical contract labels from routine confirmation.
 - Verify rendered terms against the order's `autoRenewTerms.text`; do not repeat the raw terms.
 - Explain other material authorization conditions in plain language.
 - Preserve real wallet warnings and requested diagnostics. Do not add duplicate confirmation.
@@ -121,15 +126,18 @@ Single month or one-time quota package:
 Please review the payment details:
 - Product: {product name}
 - Payment wallet: {address}
+- Payment recipient: {full validated recipient address}
 - Payment network: {network}
 - Authorized payment amount: {this order's amount and currency}
 - Quote expires: {time and timezone}
+{For a single-month plan: This purchase buys one month only.}
 After purchase, rights will be bound to the EVM wallet above.
 This pays only the current order. It does not enable automatic renewal or authorize future automatic charges.
 Do you confirm authorization and payment?
 ```
 
-- Keep order ID, recipient and authoritative contract checks in the payment checks above; omit them only from routine user-facing copy.
+- Keep order ID and authoritative contract checks in the payment checks above; omit these technical details from routine user-facing copy.
+- Render the one-month sentence for a single-month plan; omit it for a quota package.
 - Show this order's actual payment in the template, not a larger allowance cap.
 - If existing commitments make the signed permit cap exceed this payment, explain the actual cap and reason before consent, even when token allowance is sufficient.
 - A required token-allowance increase needs its actual amount/change and separate consent through the existing wallet flow.
@@ -141,6 +149,7 @@ Independent automatic-renewal authorization:
 Please review the automatic renewal and payment authorization:
 - Plan: {name}
 - Payment wallet: {address}
+- Payment recipient: {full validated recipient address}
 - Payment network: {network}
 - Renewal amount: {amount and currency} per month
 - Renewal periods: 12 (1 month each)

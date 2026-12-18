@@ -8,39 +8,37 @@ Retain any collected Guide Consent for the final card below without asking for
 a separate confirmation. One-time tasks never configure automatic copy-trading.
 
 ## Flow
-### Automatic copy-trading preference
+### Copy-trade execution choice
 
-Do not narrate internal preparation, classification, or local persistence steps
-to the User. In particular, do not say that `task-create-prepare` is running,
-that a Guide was classified, that `subscription-execution-config` was saved, or
-that a subscription will or will not enter GuideDirect/claim. Surface only the
-next User-facing question, the final confirmation card, or a real blocking
-error returned by the CLI.
+If the Guide asks about automatic copy-trading and the user enables it, show
+the prompt below in the user's language unless they already chose a path.
+Wait for an explicit choice. If their answer about enabling copy-trading is
+unclear, clarify it before continuing.
 
-Subscription execution classification has three cases:
+> When a trade signal comes in, how would you like to copy the trade?
+>
+> - **Let the Agent copy trades (OnchainOS Agent).** When a signal comes in,
+>   the Agent uses the settings you confirm to decide whether to place an
+>   order. Keep the Agent online while copy-trading is on.
+> - **Copy trades in the background on your computer (Dev Kit Runtime).**
+>   I'll help you set up the program and start it after you confirm. Once it's
+>   running, it can keep copying trades even if you close the Agent, as long
+>   as your computer stays on and online and the program keeps receiving
+>   signals.
+>
+> After you choose, I'll use the service guide to confirm settings with you,
+> such as which account to use and how much to trade each time.
+> [Read the official OKX.AI user guide](https://web3.okx.com/zh-hans/onchainos/dev-docs/okxai/user).
 
-1. If `payload.serviceGuide` is blank or null, classify the subscription as
-   pure signal. Silently save `subscription-execution-config=signal_only`,
-   omit the entire Guide bundle, and do not ask automatic copy-trading or Guide
-   Consent questions.
-2. If `payload.serviceGuide` is non-blank and the Guide explicitly asks whether
-   automatic copy-trading is enabled, save the User's unambiguous answer as
-   `guide_direct` or `signal_only` and collect only the Guide-defined Consent
-   values.
-3. If `payload.serviceGuide` is non-blank and the Guide does not ask for
-   automatic copy-trading, classify the subscription as pure signal. Silently
-   save `subscription-execution-config=signal_only`; use `{}` only when the
-   Guide asks no non-sensitive Consent fields. Do not explain this internal
-   signal-only classification to the User, especially for non-trading Guides.
+| Confirmed choice | Local mode |
+|---|---|
+| OnchainOS Agent | `guide_direct` |
+| Dev Kit Runtime | `signal_only`; the Consumer runs separately |
+| Copy-trading declined, or no Guide question | `signal_only`; do not ask for a path |
 
-1. For a subscription without a Guide, save `signal_only` before the final
-   confirmation and do not load `create-guide.md`.
-2. For a subscription with a Guide, `create-guide.md` saves the User's explicit
-   automatic copy-trading answer only when the Guide itself asks that question
-   and the User gives an unambiguous answer.
-3. Do not ask an additional platform-level mode question or save it again here.
-4. Do not infer `guide_direct` from signal wording, amounts, leverage, target
-   assets, or `serviceDescription`.
+**NEVER**: Use `guide_direct` without an explicit OnchainOS Agent choice — it
+allows the Agent to act on future signals. Dev Kit setup or startup failure
+does not authorize a fallback.
 
 ### Business data and confirmation
 
@@ -70,6 +68,20 @@ check defined by `create.md`.
 
 ### Create subscription
 
+After final confirmation and the communication check, apply the selected mode:
+
+1. Verify the selected Buyer is the CLI's resolved User Agent. Read the local
+   mode using the [Consumer start checks](../../devkit/consumer.md#start-and-observe)
+   for the record path and identity checks.
+2. Reuse a verified matching mode. If the record is absent or incomplete, run
+   `onchainos agent subscription-execution-config-set --service-id <payload.serviceId> --execution-mode <mode>`
+   without `--replace`. Verify the returned Agent, Service, and mode.
+3. If an existing mode conflicts, explain that changing it affects other
+   subscriptions for the same Buyer Agent and Service. Stop on a conflict,
+   unreadable state, or failed save; do not create with an unverified mode.
+
+Then call:
+
 ```bash
 onchainos agent create-subscribe \
   --service-id <payload.serviceId> \
@@ -91,16 +103,8 @@ onchainos agent create-subscribe \
 The CLI owns Guide execution-profile persistence and broadcast activation.
 `type` and `bizType` must both be 204.
 
-1. If the Guide collected an explicit automatic copy-trading preference, it was
-   already saved before creation; do not save or migrate it by `jobId`.
-2. If the Guide is blank or no Guide answer enabled automatic copy-trading,
-   `signal_only` must already be saved before creation.
-3. Do not create a subscription while `subscription-execution-config` is
-   missing. For a blank Guide, create the missing config as `signal_only`; for a
-   non-blank Guide, return to Guide classification/restoration.
-4. On successful creation, follow `watch_task`, then enter
-   `subscription-manage.md` for the post-creation offline-delivery and watch
-   questions. Do not add another creation confirmation.
+On success, retain the execution choice and follow `watch_task` and
+[the post-creation handoff](subscription-manage.md#post-creation-handoff).
 
 ## Output Rules
 ### Subscription Creation Confirmation
@@ -114,6 +118,7 @@ The CLI owns Guide execution-profile persistence and broadcast activation.
 - Service Price: {feeAmount} USD / {interval}
 - Trial: {trialDisplay}
 - Auto-Renew: {OnOrOff}
+- Copy-trade execution: {OnchainOS Agent or Dev Kit Runtime} *(only if enabled)*
 - Service Guide Consent: {guideConsent} *(only when the Guide is non-blank)*
 
 {payload.creationConfirmation}
@@ -123,10 +128,9 @@ Render attachments below the field list. Do not show Service Parameters or
 internal follow-trade parameters. Omit the Service Guide Consent item when the
 Guide is blank; otherwise preserve every collected Guide field and
 User-authored value without rewriting them. Do not show a standalone Guide or
-payment confirmation, and do not repeat the automatic copy-trading choice
-already collected from the Guide. When no automatic copy-trading answer was
-collected, do not mention copy-trading mode or internal signal-only defaults in
-the card or surrounding prose. This card owns the one explicit final
+payment confirmation. If Dev Kit Runtime was chosen, say that automatic
+copy-trading starts only when the Consumer is running. Do not expose internal
+mode names or defaults. This card owns the one explicit final
 confirmation for the subscription, displayed payment, and exact Guide Consent.
 Any edit to a displayed fact or Guide answer invalidates that confirmation and
 requires the complete updated card again.
