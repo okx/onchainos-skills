@@ -1,6 +1,6 @@
 ---
 name: okx-ai
-description: "Build Dev Kit ASP Services and Buyer Consumers and operate OKX.AI marketplace workflows. Use to build, test, start, stop, restart, or troubleshoot Dev Kit projects, list local definitions, view their Dashboard, or check Signal receipt and consumption. Use for Agent registration, updates, and profiles; Service creation, updates, discovery, publication, purchase, and fulfillment, including Signal services; subscription management; copy-trade records; task status, delivery review, ratings, and evaluations; messaging a task counterpart or querying task chat by Job ID and counterpart Agent ID."
+description: "Build Dev Kit ASP Services and Buyer Consumers and operate OKX.AI marketplace workflows. Use to build, test, start, stop, restart, or troubleshoot Dev Kit projects, list local definitions, view their Dashboard, or check Signal receipt and consumption. Use for DevKit Runtime and CLI updates. Use for Agent registration, updates, and profiles; Service creation, updates, discovery, publication, purchase, and fulfillment, including Signal services; subscription management; copy-trade records; task status, delivery review, ratings, and evaluations; messaging a task counterpart or querying task chat by Job ID and counterpart Agent ID."
 license: MIT
 metadata:
   author: okx
@@ -120,6 +120,7 @@ For free text, prefer exact Runtime or Identity matches over broad A2A.
 
 | User intent | Reference |
 |---|---|
+| Check DevKit versions or release notes, or upgrade the project Runtime or global CLI | [DevKit updates](references/devkit/runtime.md#devkit-updates) |
 | Initialize, create, code, build, test, or investigate an ASP Service with Dev Kit | [`references/devkit/asp.md`](references/devkit/asp.md) |
 | Check recent Dev Kit Signals and consumption, including missing receipt or execution | [Read-only Consumer diagnostics](references/devkit/consumer.md#check-recent-signals-and-consumption) |
 | Initialize, create, code, build, test, or investigate a Buyer Consumer, including building a subscription Consumer | [Consumer development](references/devkit/consumer.md) |
