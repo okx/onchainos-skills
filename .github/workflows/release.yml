@@ -130,6 +130,21 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: "Require Windows signing inputs"
+        id: windows_signing_inputs
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          SM_API_KEY: ${{ secrets.SM_API_KEY }}
+          SM_CLIENT_CERT_FILE_B64: ${{ secrets.SM_CLIENT_CERT_FILE_B64 }}
+          SM_CLIENT_CERT_PASSWORD: ${{ secrets.SM_CLIENT_CERT_PASSWORD }}
+          SM_CERTIFICATE_ID: ${{ secrets.SM_CERTIFICATE_ID }}
+          SM_CODE_SIGNING_CERT_SHA1_HASH: ${{ secrets.SM_CODE_SIGNING_CERT_SHA1_HASH }}
+        run: |
+          ./scripts/release/windows-signing.ps1 -Stage Inputs -Target $env:TARGET `
+            -BinaryPath "${env:BIN_NAME}-${env:TARGET}.exe"
+
       - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-03-27
         with:
           targets: ${{ matrix.target }}
@@ -188,60 +203,92 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
-          Copy-Item "${env:CARGO_DIR}\target\${env:TARGET}\release\${env:BIN_NAME}.exe" `
-                    "${env:BIN_NAME}-${env:TARGET}.exe"
+          try {
+            Copy-Item "${env:CARGO_DIR}\target\${env:TARGET}\release\${env:BIN_NAME}.exe" `
+                      "${env:BIN_NAME}-${env:TARGET}.exe" -ErrorAction Stop
+          } catch {
+            Write-Host "::error::Windows target=$env:TARGET stage=Prepare file=${env:BIN_NAME}-${env:TARGET}.exe reason=Could not prepare Windows executable."
+            exit 1
+          }
 
       # ── Windows code signing with jsign + DigiCert ONE ──
       - name: "Setup DigiCert certificate"
-        if: runner.os == 'Windows' && env.SM_API_KEY != ''
+        if: runner.os == 'Windows'
         env:
           SM_API_KEY: ${{ secrets.SM_API_KEY }}
           SM_CLIENT_CERT_FILE_B64: ${{ secrets.SM_CLIENT_CERT_FILE_B64 }}
         shell: pwsh
         run: |
-          $certPath = "${{ runner.temp }}\Certificate_pkcs12.p12"
-          [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:SM_CLIENT_CERT_FILE_B64))
-          Write-Host "Certificate file size: $((Get-Item $certPath).Length) bytes"
-          "SM_CLIENT_CERT_FILE=$certPath" >> $env:GITHUB_ENV
+          try {
+            $certPath = "${{ runner.temp }}\Certificate_pkcs12.p12"
+            $certBytes = [Convert]::FromBase64String($env:SM_CLIENT_CERT_FILE_B64)
+            if ($certBytes.Length -eq 0) {
+              throw 'Decoded DigiCert client certificate is empty.'
+            }
+            [IO.File]::WriteAllBytes($certPath, $certBytes)
+            "SM_CLIENT_CERT_FILE=$certPath" >> $env:GITHUB_ENV
+          } catch {
+            Write-Host "::error::Windows target=${{ matrix.target }} stage=Setup file=${{ env.BIN_NAME }}-${{ matrix.target }}.exe reason=Could not prepare DigiCert certificate."
+            exit 1
+          }
 
       - name: "Download jsign"
-        if: runner.os == 'Windows' && env.SM_API_KEY != ''
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Invoke-WebRequest -Uri "https://github.com/ebourg/jsign/releases/download/7.5/jsign-7.5.jar" `
-            -OutFile "${{ runner.temp }}\jsign.jar"
+          try {
+            Invoke-WebRequest -Uri "https://github.com/ebourg/jsign/releases/download/7.5/jsign-7.5.jar" `
+              -OutFile "${{ runner.temp }}\jsign.jar" -ErrorAction Stop
+          } catch {
+            Write-Host "::error::Windows target=${{ matrix.target }} stage=Download file=${{ env.BIN_NAME }}-${{ matrix.target }}.exe reason=Could not download signing tool."
+            exit 1
+          }
 
       - name: "Sign Windows binary (DigiCert ONE via jsign)"
-        if: runner.os == 'Windows' && env.SM_API_KEY != ''
+        id: windows_sign
+        if: runner.os == 'Windows' && steps.windows_signing_inputs.outcome == 'success'
         shell: pwsh
         env:
           SM_API_KEY: ${{ secrets.SM_API_KEY }}
           SM_CLIENT_CERT_PASSWORD: ${{ secrets.SM_CLIENT_CERT_PASSWORD }}
           SM_CERTIFICATE_ID: ${{ secrets.SM_CERTIFICATE_ID }}
+          TARGET: ${{ matrix.target }}
         run: |
-          $storepass = "$env:SM_API_KEY|$env:SM_CLIENT_CERT_FILE|$env:SM_CLIENT_CERT_PASSWORD"
-          java -jar "${{ runner.temp }}\jsign.jar" `
-            --storetype DIGICERTONE `
-            --storepass $storepass `
-            --alias "$env:SM_CERTIFICATE_ID" `
-            --tsaurl "http://timestamp.digicert.com" `
-            "${{ env.BIN_NAME }}-${{ matrix.target }}.exe"
+          ./scripts/release/windows-signing.ps1 -Stage Sign -Target $env:TARGET `
+            -BinaryPath "${env:BIN_NAME}-${env:TARGET}.exe" -JsignPath "${{ runner.temp }}\jsign.jar"
 
       - name: "Verify Windows binary signature"
-        if: runner.os == 'Windows' && env.SM_API_KEY != ''
+        id: windows_verify
+        if: runner.os == 'Windows' && steps.windows_sign.outcome == 'success'
         shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          SM_CODE_SIGNING_CERT_SHA1_HASH: ${{ secrets.SM_CODE_SIGNING_CERT_SHA1_HASH }}
         run: |
-          $sig = Get-AuthenticodeSignature "${{ env.BIN_NAME }}-${{ matrix.target }}.exe"
-          Write-Host "Signature status: $($sig.Status)"
-          Write-Host "Signer: $($sig.SignerCertificate.Subject)"
-          if ($sig.Status -ne 'Valid') {
-            Write-Host "::warning::Code signing verification failed with status: $($sig.Status)"
+          ./scripts/release/windows-signing.ps1 -Stage Verify -Target $env:TARGET `
+            -BinaryPath "${env:BIN_NAME}-${env:TARGET}.exe"
+
+      - name: "Require completed Windows signing and verification"
+        if: success() && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          INPUTS_OUTCOME: ${{ steps.windows_signing_inputs.outcome }}
+          SIGN_OUTCOME: ${{ steps.windows_sign.outcome }}
+          VERIFY_OUTCOME: ${{ steps.windows_verify.outcome }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          if ($env:INPUTS_OUTCOME -ne 'success' -or $env:SIGN_OUTCOME -ne 'success' -or $env:VERIFY_OUTCOME -ne 'success') {
+            Write-Host "::error::Windows target=$env:TARGET stage=Upload file=${env:BIN_NAME}-${env:TARGET}.exe reason=Signing or verification did not complete successfully."
+            exit 1
           }
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: success() && (runner.os != 'Windows' || (steps.windows_signing_inputs.outcome == 'success' && steps.windows_sign.outcome == 'success' && steps.windows_verify.outcome == 'success'))
         with:
           name: ${{ env.BIN_NAME }}-${{ matrix.target }}
-          path: ${{ env.BIN_NAME }}-${{ matrix.target }}*
+          # Windows uploads exactly the executable checked by the gate.
+          path: ${{ runner.os == 'Windows' && format('{0}-{1}.exe', env.BIN_NAME, matrix.target) || format('{0}-{1}*', env.BIN_NAME, matrix.target) }}
+          if-no-files-found: ${{ runner.os == 'Windows' && 'error' || 'warn' }}
 
       - name: "Upload gnu-named alias (musl builds only)"
         if: contains(matrix.target, 'musl')
