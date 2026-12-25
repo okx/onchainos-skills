@@ -4,7 +4,7 @@ description: "Build Dev Kit ASP Services and Buyer Consumers and operate OKX.AI 
 license: MIT
 metadata:
   author: okx
-  version: "4.7.0"
+  version: "4.7.1"
   homepage: "https://web3.okx.com"
 ---
 

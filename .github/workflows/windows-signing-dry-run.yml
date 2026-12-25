@@ -1,0 +1,185 @@
+name: Windows signing dry run
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  require-protected-main-ref:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Require protected main and record dispatched revision
+        shell: bash
+        env:
+          DISPATCH_REF: ${{ github.ref }}
+          REF_PROTECTED: ${{ github.ref_protected }}
+          DISPATCH_SHA: ${{ github.sha }}
+        run: |
+          if [[ "$DISPATCH_REF" != "refs/heads/main" ]]; then
+            echo "::error::Dry run is allowed only from refs/heads/main."
+            exit 1
+          fi
+          if [[ "$REF_PROTECTED" != "true" ]]; then
+            echo "::error::Dry run requires GitHub branch protection or a ruleset on main."
+            exit 1
+          fi
+          echo "Validated protected ref $DISPATCH_REF at revision $DISPATCH_SHA."
+
+  windows-x64-signing-dry-run:
+    needs: require-protected-main-ref
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_DIR: cli
+      BIN_NAME: onchainos
+      TARGET: x86_64-pc-windows-msvc
+
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable @ 2026-03-27
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build Windows x64 release binary
+        working-directory: cli
+        shell: bash
+        env:
+          TARGET: ${{ env.TARGET }}
+        run: cargo build --release --target "$TARGET"
+
+      - name: Prepare Windows x64 executable
+        shell: pwsh
+        env:
+          TARGET: ${{ env.TARGET }}
+        run: |
+          try {
+            $source = Join-Path $env:CARGO_DIR "target\$env:TARGET\release\$env:BIN_NAME.exe"
+            $destination = "$env:BIN_NAME-$env:TARGET.exe"
+            Copy-Item -LiteralPath $source -Destination $destination -ErrorAction Stop
+          } catch {
+            Write-Host "::error::Windows target=$env:TARGET stage=Prepare file=$env:BIN_NAME-$env:TARGET.exe reason=Could not prepare Windows executable."
+            exit 1
+          }
+
+      - name: Require Windows signing inputs
+        id: windows_signing_inputs
+        shell: pwsh
+        env:
+          TARGET: ${{ env.TARGET }}
+          SM_API_KEY: ${{ secrets.SM_API_KEY }}
+          SM_CLIENT_CERT_FILE_B64: ${{ secrets.SM_CLIENT_CERT_FILE_B64 }}
+          SM_CLIENT_CERT_PASSWORD: ${{ secrets.SM_CLIENT_CERT_PASSWORD }}
+          SM_CERTIFICATE_ID: ${{ secrets.SM_CERTIFICATE_ID }}
+          SM_CODE_SIGNING_CERT_SHA1_HASH: ${{ secrets.SM_CODE_SIGNING_CERT_SHA1_HASH }}
+        run: |
+          ./scripts/release/windows-signing.ps1 -Stage Inputs -Target $env:TARGET `
+            -BinaryPath "$env:BIN_NAME-$env:TARGET.exe"
+
+      - name: Prepare temporary DigiCert client certificate
+        if: steps.windows_signing_inputs.outcome == 'success'
+        shell: pwsh
+        env:
+          SM_CLIENT_CERT_FILE_B64: ${{ secrets.SM_CLIENT_CERT_FILE_B64 }}
+        run: |
+          try {
+            $certPath = Join-Path $env:RUNNER_TEMP 'Certificate_pkcs12.p12'
+            $certBytes = [Convert]::FromBase64String($env:SM_CLIENT_CERT_FILE_B64)
+            if ($certBytes.Length -eq 0) {
+              throw 'Decoded DigiCert client certificate is empty.'
+            }
+            [IO.File]::WriteAllBytes($certPath, $certBytes)
+            "SM_CLIENT_CERT_FILE=$certPath" >> $env:GITHUB_ENV
+          } catch {
+            Write-Host "::error::Windows target=$env:TARGET stage=Setup file=$env:BIN_NAME-$env:TARGET.exe reason=Could not prepare DigiCert certificate."
+            exit 1
+          }
+
+      - name: Download jsign
+        if: steps.windows_signing_inputs.outcome == 'success'
+        shell: pwsh
+        run: |
+          try {
+            $jsignPath = Join-Path $env:RUNNER_TEMP 'jsign.jar'
+            Invoke-WebRequest -Uri 'https://github.com/ebourg/jsign/releases/download/7.5/jsign-7.5.jar' `
+              -OutFile $jsignPath -ErrorAction Stop
+            "JSIGN_PATH=$jsignPath" >> $env:GITHUB_ENV
+          } catch {
+            Write-Host "::error::Windows target=$env:TARGET stage=Download file=$env:BIN_NAME-$env:TARGET.exe reason=Could not download signing tool."
+            exit 1
+          }
+
+      - name: Sign Windows x64 executable
+        id: windows_sign
+        if: steps.windows_signing_inputs.outcome == 'success'
+        shell: pwsh
+        env:
+          TARGET: ${{ env.TARGET }}
+          SM_API_KEY: ${{ secrets.SM_API_KEY }}
+          SM_CLIENT_CERT_PASSWORD: ${{ secrets.SM_CLIENT_CERT_PASSWORD }}
+          SM_CERTIFICATE_ID: ${{ secrets.SM_CERTIFICATE_ID }}
+        run: |
+          ./scripts/release/windows-signing.ps1 -Stage Sign -Target $env:TARGET `
+            -BinaryPath "$env:BIN_NAME-$env:TARGET.exe" -JsignPath $env:JSIGN_PATH
+
+      - name: Verify Windows x64 Authenticode signature
+        id: windows_verify
+        if: steps.windows_sign.outcome == 'success'
+        shell: pwsh
+        env:
+          TARGET: ${{ env.TARGET }}
+          SM_CODE_SIGNING_CERT_SHA1_HASH: ${{ secrets.SM_CODE_SIGNING_CERT_SHA1_HASH }}
+        run: |
+          ./scripts/release/windows-signing.ps1 -Stage Verify -Target $env:TARGET `
+            -BinaryPath "$env:BIN_NAME-$env:TARGET.exe"
+
+      - name: Require successful input, signing, and verification
+        if: ${{ always() }}
+        shell: pwsh
+        env:
+          INPUTS_OUTCOME: ${{ steps.windows_signing_inputs.outcome }}
+          SIGN_OUTCOME: ${{ steps.windows_sign.outcome }}
+          VERIFY_OUTCOME: ${{ steps.windows_verify.outcome }}
+          TARGET: ${{ env.TARGET }}
+        run: |
+          if ($env:INPUTS_OUTCOME -ne 'success' -or $env:SIGN_OUTCOME -ne 'success' -or $env:VERIFY_OUTCOME -ne 'success') {
+            Write-Host "::error::Windows target=$env:TARGET stage=Verify file=$env:BIN_NAME-$env:TARGET.exe reason=Signing or verification failed or was skipped."
+            exit 1
+          }
+          Write-Host "Windows target=$env:TARGET isolated signing dry run passed."
+
+      - name: Remove temporary signing certificate and build artifacts
+        if: ${{ always() }}
+        shell: pwsh
+        env:
+          TARGET: ${{ env.TARGET }}
+        run: |
+          $paths = @(
+            (Join-Path $env:RUNNER_TEMP 'Certificate_pkcs12.p12'),
+            (Join-Path $env:RUNNER_TEMP 'jsign.jar'),
+            (Join-Path $PWD "$env:BIN_NAME-$env:TARGET.exe"),
+            (Join-Path $env:CARGO_DIR "target\$env:TARGET")
+          )
+          try {
+            foreach ($path in $paths) {
+              if (Test-Path -LiteralPath $path) {
+                Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop
+              }
+              if (Test-Path -LiteralPath $path) {
+                throw 'Temporary signing material remains.'
+              }
+            }
+          } catch {
+            Write-Host "::error::Windows target=$env:TARGET stage=Cleanup file=$env:BIN_NAME-$env:TARGET.exe reason=Could not remove temporary signing material."
+            exit 1
+          }
